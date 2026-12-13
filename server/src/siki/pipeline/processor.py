@@ -1,0 +1,282 @@
+"""Decoupled background audio processor (Chronicle invariant: storage never waits on STT)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import uuid
+from pathlib import Path
+
+from siki.analysis.duet_bridge import ClaudeDuetMacBridge
+from siki.analysis.engine import AnalysisEngine
+from siki.analysis.proactive_runner import ProactivePrepRunner
+from siki.analysis.webhook_notifier import HandoffWebhookNotifier
+from siki.config import SikiSettings
+from siki.domain.models import (
+    ActionTier,
+    AnalysisMode,
+    ChunkStatus,
+    ConversationKind,
+    Transcript,
+    TranscriptSegment,
+)
+from siki.speaker.verifier import AudioTooShortError, SpeakerVerifier
+from siki.storage.audio_store import AudioStore
+from siki.storage.database import SikiDatabase
+from siki.stt.base import Transcriber
+from siki.stt.text_sanitizer import is_hallucination_or_noise, sanitize_korean_text
+
+logger = logging.getLogger(__name__)
+
+
+class AudioPipelineProcessor:
+    """Consumes durably stored AudioChunks and runs STT -> Speaker -> Analysis -> Handoff."""
+
+    def __init__(
+        self,
+        *,
+        settings: SikiSettings,
+        db: SikiDatabase,
+        audio_store: AudioStore,
+        transcriber: Transcriber,
+        speaker_verifier: SpeakerVerifier,
+        analysis_engine: AnalysisEngine,
+        proactive_runner: ProactivePrepRunner | None = None,
+        webhook_notifier: HandoffWebhookNotifier | None = None,
+        duet_bridge: ClaudeDuetMacBridge | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.audio_store = audio_store
+        self.transcriber = transcriber
+        self.speaker_verifier = speaker_verifier
+        self.analysis_engine = analysis_engine
+        self.proactive_runner = proactive_runner
+        self.webhook_notifier = webhook_notifier
+        self.duet_bridge = duet_bridge
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._bg_tasks: set[asyncio.Task[object]] = set()
+        self._worker_task: asyncio.Task[None] | None = None
+        self._retention_task: asyncio.Task[None] | None = None
+
+    def enqueue(self, chunk_id: str) -> None:
+        self._queue.put_nowait(chunk_id)
+
+    async def start(self) -> None:
+        # Recover stored or interrupted-processing chunks from before a restart
+        for pending in self.db.list_pending_chunks(limit=1000):
+            if pending.status in (ChunkStatus.STORED, ChunkStatus.PROCESSING):
+                self._queue.put_nowait(pending.chunk_id)
+        self._worker_task = asyncio.create_task(self._worker_loop(), name="siki-pipeline-worker")
+        self._retention_task = asyncio.create_task(self._retention_loop(), name="siki-retention-sweeper")
+
+    async def stop(self) -> None:
+        for task in (self._worker_task, self._retention_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+    async def _worker_loop(self) -> None:
+        while True:
+            chunk_id = await self._queue.get()
+            try:
+                await self.process_chunk(chunk_id)
+            except Exception:
+                logger.exception("Unhandled error while processing chunk %s", chunk_id)
+            finally:
+                self._queue.task_done()
+
+    async def _retention_loop(self) -> None:
+        while True:
+            try:
+                self.sweep_expired_audio()
+            except Exception:
+                logger.exception("Retention sweep failed")
+            await asyncio.sleep(self.settings.retention_sweep_interval_seconds)
+
+    def sweep_expired_audio(self) -> int:
+        """Delete raw audio files older than retention window while preserving transcripts."""
+        expired_paths = self.db.expire_old_audio_paths()
+        deleted = 0
+        for path in expired_paths:
+            if self.audio_store.delete_file(path):
+                deleted += 1
+        return deleted
+
+    async def process_chunk(
+        self,
+        chunk_id: str,
+        *,
+        bypass_pre_gate: bool = False,
+    ) -> Transcript | None:
+        chunk = self.db.get_chunk(chunk_id)
+        if not chunk or not chunk.audio_path:
+            return None
+
+        audio_path = Path(chunk.audio_path)
+        if not audio_path.exists():
+            self.db.update_chunk_status(chunk_id, ChunkStatus.FAILED, "Audio file missing on disk")
+            return None
+
+        self.db.update_chunk_status(chunk_id, ChunkStatus.PROCESSING)
+        try:
+            profiles = self.db.list_voice_profiles()
+            if (
+                not bypass_pre_gate
+                and self.settings.speaker_pre_gate
+                and any(p.is_self for p in profiles)
+            ):
+                has_self_candidate = await asyncio.to_thread(
+                    self.speaker_verifier.has_potential_self_speech,
+                    audio_path,
+                    profiles,
+                    slack=self.settings.speaker_pre_gate_slack,
+                )
+                if not has_self_candidate:
+                    # Fast-path: pure background/TV/stranger clip -> skip heavy Whisper STT (~90% CPU saved)
+                    transcript = Transcript(
+                        transcript_id=f"tr_{uuid.uuid4().hex[:12]}",
+                        chunk_id=chunk.chunk_id,
+                        session_id=chunk.session_id,
+                        stt_engine="speaker-pre-gate:skipped",
+                        language="ko-KR",
+                        kind=ConversationKind.BACKGROUND,
+                        full_text="",
+                        has_self_speech=False,
+                        segments=[],
+                    )
+                    transcript = self.db.save_transcript(transcript)
+                    self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
+                    return transcript
+
+            active_vocab = [t.term for t in self.db.list_speech_memory_terms(limit=25)]
+            stt_result = await self.transcriber.transcribe(
+                audio_path,
+                language=self.settings.stt_language,
+                custom_vocab=active_vocab or None,
+            )
+            enriched_segments: list[TranscriptSegment] = []
+            has_self_speech = False
+            distinct_speakers: set[str] = set()
+
+            for seg in stt_result.segments:
+                clean_seg_text = sanitize_korean_text(seg.text)
+                if is_hallucination_or_noise(
+                    clean_seg_text,
+                    no_speech_prob=seg.no_speech_prob,
+                    compression_ratio=seg.compression_ratio,
+                ):
+                    continue
+
+                distinct_speakers.add(seg.speaker_id)
+                is_self = False
+                self_conf = 0.0
+                best_dist: float | None = None
+                runner_up_dist: float | None = None
+
+                if profiles:
+                    try:
+                        emb, _ = self.speaker_verifier.extract_from_audio(
+                            audio_path,
+                            start_ms=seg.start_ms,
+                            end_ms=seg.end_ms,
+                        )
+                        is_self, decision = self.speaker_verifier.match_embedding(emb, profiles)
+                        self_conf = decision.confidence
+                        best_dist = decision.best_distance if decision.best_distance != float("inf") else None
+                        runner_up_dist = (
+                            decision.runner_up_distance
+                            if decision.runner_up_distance != float("inf")
+                            else None
+                        )
+                    except AudioTooShortError:
+                        # Guardrail from Omi (#4572): segments < 0.5s skip speaker embedding
+                        pass
+                    except Exception:
+                        logger.warning(
+                            "Speaker verification skipped for segment in %s", chunk_id, exc_info=True
+                        )
+
+                if is_self:
+                    has_self_speech = True
+
+                enriched_segments.append(
+                    TranscriptSegment(
+                        speaker_id="self" if is_self else seg.speaker_id,
+                        is_self=is_self,
+                        self_confidence=self_conf,
+                        best_distance=best_dist,
+                        runner_up_distance=runner_up_dist,
+                        start_ms=seg.start_ms,
+                        end_ms=seg.end_ms,
+                        text=clean_seg_text,
+                        confidence=seg.confidence,
+                    )
+                )
+
+            cleaned_full_text = " ".join(s.text for s in enriched_segments).strip()
+
+            # Classify conversation kind (distinguish monologue vs conversation vs background)
+            if not cleaned_full_text:
+                kind = ConversationKind.BACKGROUND
+            elif profiles and not has_self_speech:
+                kind = ConversationKind.BACKGROUND
+            elif len(distinct_speakers) <= 1 and has_self_speech:
+                kind = ConversationKind.MONOLOGUE
+            else:
+                kind = ConversationKind.CONVERSATION
+
+            transcript = Transcript(
+                transcript_id=f"tr_{uuid.uuid4().hex[:12]}",
+                chunk_id=chunk.chunk_id,
+                session_id=chunk.session_id,
+                stt_engine=stt_result.engine,
+                language=stt_result.language,
+                kind=kind,
+                full_text=cleaned_full_text,
+                has_self_speech=has_self_speech,
+                segments=enriched_segments,
+            )
+            transcript = self.db.save_transcript(transcript)
+
+            if kind != ConversationKind.BACKGROUND and transcript.full_text.strip():
+                analysis_out = await self.analysis_engine.analyze(transcript)
+                self.db.save_analysis(analysis_out.context)
+                for handoff in analysis_out.handoffs:
+                    self.db.save_handoff(handoff)
+                    if handoff.action_tier == ActionTier.PROACTIVE_PREP:
+                        if self.duet_bridge is not None and self.duet_bridge.enabled:
+                            dt = asyncio.create_task(
+                                self.duet_bridge.notify(handoff),
+                                name=f"siki-duet-{handoff.handoff_id}",
+                            )
+                            self._bg_tasks.add(dt)
+                            dt.add_done_callback(self._bg_tasks.discard)
+                        if self.webhook_notifier is not None and self.webhook_notifier.enabled:
+                            wt = asyncio.create_task(
+                                self.webhook_notifier.notify(handoff),
+                                name=f"siki-webhook-{handoff.handoff_id}",
+                            )
+                            self._bg_tasks.add(wt)
+                            wt.add_done_callback(self._bg_tasks.discard)
+                        if (
+                            self.proactive_runner is not None
+                            and self.settings.proactive_auto_run
+                            and self.settings.analysis_mode == AnalysisMode.CLI_PLUGIN.value
+                        ):
+                            t = asyncio.create_task(
+                                self.proactive_runner.run_for_handoff(handoff.handoff_id),
+                                name=f"siki-prep-{handoff.handoff_id}",
+                            )
+                            self._bg_tasks.add(t)
+                            t.add_done_callback(self._bg_tasks.discard)
+
+            self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
+            return transcript
+        except Exception as exc:
+            # Capture durability invariant: keep audio file & chunk record intact on STT failure!
+            self.db.update_chunk_status(chunk_id, ChunkStatus.FAILED, str(exc))
+            return None

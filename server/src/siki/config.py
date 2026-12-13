@@ -1,0 +1,94 @@
+"""Siki server configuration."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class SikiSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_prefix="SIKI_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    host: str = "0.0.0.0"
+    port: int = 8765
+    data_dir: Path = Path("./data")
+    api_key: str = "change-me-local-dev-key"
+
+    # Privacy & retention defaults (AGENTS.md Section 2)
+    audio_retention_days: int = Field(default=7, ge=0, le=365)
+    retention_sweep_interval_seconds: int = Field(default=3600, ge=30)
+
+    # Korean STT backend
+    stt_backend: Literal["faster_whisper", "mlx_whisper", "gemini", "returnzero", "clova", "mock"] = (
+        "faster_whisper"
+    )
+    whisper_model: str = "large-v3-turbo"
+    whisper_device: str = "cpu"
+    whisper_compute_type: str = "int8"
+    whisper_cpu_threads: int = Field(default=2, ge=1, le=16)
+    mlx_whisper_model: str = "mlx-community/whisper-large-v3-turbo"
+    stt_language: str = "ko"
+
+    # Optional cloud Korean STT credentials
+    gemini_api_key: str = ""
+    gemini_stt_model: str = "gemini-transcribe-1"
+    returnzero_client_id: str = ""
+    returnzero_client_secret: str = ""
+    clova_speech_invoke_url: str = ""
+    clova_speech_secret_key: str = ""
+
+    # Speaker verification policy (empirically calibrated with 3D-Speaker Cam++ ONNX)
+    speaker_backend: Literal["sherpa_campplus", "spectral"] = "sherpa_campplus"
+    speaker_min_seconds: float = Field(default=0.5, gt=0.0)
+    speaker_match_threshold: float = Field(default=0.45, gt=0.0, lt=2.0)
+    speaker_match_margin: float = Field(default=0.08, ge=0.0, lt=2.0)
+    speaker_pre_gate: bool = True
+    speaker_pre_gate_slack: float = Field(default=0.12, ge=0.0, le=0.5)
+
+    # Analysis mode (AGENTS.md Section 4.4)
+    analysis_mode: Literal["passthrough", "local_llm", "byok_api", "cli_plugin"] = "passthrough"
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_model: str = "qwen2.5:7b"
+    llm_api_key: str = ""
+    llm_base_url: str = ""
+    llm_model: str = ""
+    cli_command: str = "claude"
+    cli_model: str = "haiku"
+    proactive_auto_run: bool = True
+
+    # Optional secret token protecting Remote HTTPS MCP (e.g., Claude Duet via Cloudflare Tunnel)
+    mcp_token: str = ""
+
+    # Optional real-time push webhook (e.g., Claude Routine API Trigger or Grok Bot webhook)
+    handoff_webhook_url: str = ""
+    handoff_webhook_token: str = ""
+
+    # Optional macOS direct bridge to push real-time handoffs into Claude Duet (#siki)
+    duet_bridge_enabled: bool = False
+    duet_bridge_channel: str = "siki"
+    duet_bridge_binary: str = ""
+    duet_bridge_allow_switch: bool = True
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "siki.db"
+
+    @property
+    def audio_dir(self) -> Path:
+        return self.data_dir / "audio"
+
+    @property
+    def voiceprint_dir(self) -> Path:
+        return self.data_dir / "voiceprints"
+
+    @property
+    def releases_dir(self) -> Path:
+        return self.data_dir / "releases"

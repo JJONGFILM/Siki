@@ -1,0 +1,600 @@
+"""REST API routes for Android/wearable clients and approval UX."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse, HTMLResponse
+from pydantic import BaseModel, Field
+
+from siki.api.web_ui import WEB_UI_HTML
+from siki.domain.models import (
+    ActionTier,
+    ApprovalState,
+    AudioChunk,
+    ChunkStatus,
+    DeviceType,
+    TranscriptCorrection,
+    VoiceProfile,
+    utc_now,
+)
+from siki.memory.speech_memory import blend_voiceprint, extract_correction_pairs
+from siki.speaker.verifier import AudioTooShortError
+
+router = APIRouter()
+
+
+def require_api_key(
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+) -> None:
+    expected = request.app.state.settings.api_key
+    if not expected:
+        return
+    token = x_api_key
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    if token != expected:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+
+
+class ForgetRequest(BaseModel):
+    minutes: int = Field(ge=1, le=1440, default=5)
+
+
+class CalibrateTranscriptRequest(BaseModel):
+    corrected_text: str | None = None
+    is_self_confirmed: bool | None = None
+
+
+@router.get("/", response_class=HTMLResponse)
+async def web_console() -> HTMLResponse:
+    return HTMLResponse(content=WEB_UI_HTML)
+
+
+@router.get("/health")
+async def health(request: Request) -> dict[str, object]:
+    settings = request.app.state.settings
+    profiles = request.app.state.db.list_voice_profiles()
+    duet_bridge = getattr(request.app.state, "duet_bridge", None)
+    return {
+        "status": "ok",
+        "version": "0.1.0",
+        "stt_backend": settings.stt_backend,
+        "analysis_mode": settings.analysis_mode,
+        "audio_retention_days": settings.audio_retention_days,
+        "self_voice_enrolled": any(p.is_self for p in profiles),
+        "duet_bridge_enabled": bool(duet_bridge and duet_bridge.enabled),
+    }
+
+
+@router.get("/v1/app/android/latest")
+async def get_latest_android_release(request: Request) -> dict[str, object]:
+    """Return metadata for the latest self-hosted Android APK release (OTA updater)."""
+    import json
+
+    releases_dir = request.app.state.settings.releases_dir
+    meta_path = releases_dir / "android-latest.json"
+    apk_path = releases_dir / "siki-latest.apk"
+    if not meta_path.exists() or not apk_path.exists():
+        return {"available": False}
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    return {
+        "available": True,
+        "version_code": int(meta.get("version_code", 0)),
+        "version_name": str(meta.get("version_name", "")),
+        "sha256": str(meta.get("sha256", "")),
+        "size_bytes": apk_path.stat().st_size,
+        "release_notes": str(meta.get("release_notes", "")),
+        "download_url": "/v1/app/android/latest.apk",
+    }
+
+
+@router.api_route("/v1/app/android/latest.apk", methods=["GET", "HEAD"])
+async def download_latest_android_apk(request: Request) -> FileResponse:
+    """Stream the latest Android APK directly from the Siki server for 1-tap OTA updates."""
+    import json
+
+    releases_dir = request.app.state.settings.releases_dir
+    apk_path = releases_dir / "siki-latest.apk"
+    if not apk_path.exists():
+        raise HTTPException(status_code=404, detail="No Android APK published on this server")
+
+    filename = "Siki-latest.apk"
+    meta_path = releases_dir / "android-latest.json"
+    if meta_path.exists():
+        try:
+            ver = json.loads(meta_path.read_text(encoding="utf-8")).get("version_name", "")
+            if ver:
+                filename = f"Siki-v{ver}.apk"
+        except Exception:
+            pass
+
+    return FileResponse(
+        path=apk_path,
+        media_type="application/vnd.android.package-archive",
+        filename=filename,
+    )
+
+
+@router.post("/v1/voice-profile/enroll", dependencies=[Depends(require_api_key)])
+async def enroll_voice_profile(
+    request: Request,
+    audio: UploadFile = File(...),
+    label: str = Form(default="self"),
+    is_self: bool = Form(default=True),
+    device_type: str = Form(default=""),
+) -> dict[str, object]:
+    """Enroll a natural speech sample as a self voiceprint (supports per-device profiles)."""
+    payload = await audio.read()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+
+    verifier = request.app.state.speaker_verifier
+    try:
+        embedding, duration = verifier.extract_from_audio(payload)
+    except AudioTooShortError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid audio: {exc}") from exc
+
+    clean_dev = device_type.strip().lower()
+    if is_self:
+        profile_id = f"self_{clean_dev}" if clean_dev else "self"
+    else:
+        profile_id = f"spk_{uuid.uuid4().hex[:10]}"
+    now = utc_now()
+    profile = VoiceProfile(
+        profile_id=profile_id,
+        label=label,
+        is_self=is_self,
+        sample_duration_seconds=round(duration, 3),
+        embedding=embedding.tolist(),
+        created_at=now,
+        updated_at=now,
+    )
+    saved = request.app.state.db.upsert_voice_profile(profile)
+    return {
+        "profile_id": saved.profile_id,
+        "label": saved.label,
+        "is_self": saved.is_self,
+        "sample_duration_seconds": saved.sample_duration_seconds,
+        "embedding_dim": len(saved.embedding),
+    }
+
+
+@router.post("/v1/voice-profile/enroll-from-chunk/{chunk_id}", dependencies=[Depends(require_api_key)])
+async def enroll_voice_from_existing_chunk(
+    request: Request,
+    chunk_id: str,
+    label: str = "self",
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> dict[str, object]:
+    """Enroll self voiceprint later from an already-recorded chunk (no live 30s talk required)."""
+    from pathlib import Path
+
+    chunk = request.app.state.db.get_chunk(chunk_id)
+    if not chunk or not chunk.audio_path:
+        raise HTTPException(status_code=404, detail="Audio chunk not found or already expired")
+
+    audio_path = Path(chunk.audio_path)
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file no longer exists on disk")
+
+    verifier = request.app.state.speaker_verifier
+    try:
+        embedding, duration = verifier.extract_from_wav(
+            audio_path,
+            start_ms=start_ms,
+            end_ms=end_ms,
+        )
+    except AudioTooShortError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot enroll from chunk: {exc}") from exc
+
+    now = utc_now()
+    profile = VoiceProfile(
+        profile_id="self",
+        label=label,
+        is_self=True,
+        sample_duration_seconds=round(duration, 3),
+        embedding=embedding.tolist(),
+        created_at=now,
+        updated_at=now,
+    )
+    saved = request.app.state.db.upsert_voice_profile(profile)
+    return {
+        "profile_id": saved.profile_id,
+        "source_chunk_id": chunk_id,
+        "sample_duration_seconds": saved.sample_duration_seconds,
+        "embedding_dim": len(saved.embedding),
+    }
+
+
+@router.post(
+    "/v1/chunks/upload",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_api_key)],
+)
+async def upload_audio_chunk(
+    request: Request,
+    audio: UploadFile = File(...),
+    session_id: str = Form(...),
+    client_chunk_id: str | None = Form(default=None),
+    device_type: DeviceType = Form(default=DeviceType.ANDROID_PHONE),
+    started_at: str | None = Form(default=None),
+    ended_at: str | None = Form(default=None),
+    duration_seconds: float = Form(default=0.0),
+) -> dict[str, object]:
+    """Durably persist an uploaded VAD audio segment first, then enqueue async STT/analysis."""
+    db = request.app.state.db
+    if client_chunk_id:
+        existing = db.get_chunk_by_client_id(client_chunk_id)
+        if existing:
+            return {
+                "chunk_id": existing.chunk_id,
+                "status": existing.status.value,
+                "deduplicated": True,
+                "expires_at": existing.expires_at.isoformat(),
+            }
+
+    payload = await audio.read()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty audio upload")
+
+    settings = request.app.state.settings
+    chunk_id = f"chk_{uuid.uuid4().hex[:14]}"
+    mime_type = audio.content_type or "audio/wav"
+
+    # Non-negotiable invariant: atomic disk write + DB commit BEFORE any STT/LLM call
+    saved_path, sha256, byte_size = request.app.state.audio_store.save_atomic(
+        chunk_id, payload, mime_type
+    )
+    now = utc_now()
+    start_dt = datetime.fromisoformat(started_at) if started_at else now
+    if start_dt.tzinfo is None:
+        start_dt = start_dt.replace(tzinfo=UTC)
+    end_dt = datetime.fromisoformat(ended_at) if ended_at else now
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=UTC)
+
+    chunk = AudioChunk(
+        chunk_id=chunk_id,
+        client_chunk_id=client_chunk_id,
+        session_id=session_id,
+        device_type=device_type,
+        started_at=start_dt,
+        ended_at=end_dt,
+        duration_seconds=max(0.0, duration_seconds),
+        mime_type=mime_type,
+        audio_path=str(saved_path),
+        sha256=sha256,
+        byte_size=byte_size,
+        status=ChunkStatus.STORED,
+        expires_at=now + timedelta(days=settings.audio_retention_days),
+        created_at=now,
+    )
+    db.save_chunk(chunk)
+    request.app.state.processor.enqueue(chunk.chunk_id)
+
+    return {
+        "chunk_id": chunk.chunk_id,
+        "status": chunk.status.value,
+        "deduplicated": False,
+        "expires_at": chunk.expires_at.isoformat(),
+    }
+
+
+@router.api_route(
+    "/v1/chunks/{chunk_id}/audio",
+    methods=["GET", "HEAD"],
+    dependencies=[Depends(require_api_key)],
+)
+async def stream_chunk_audio(request: Request, chunk_id: str) -> FileResponse:
+    """Stream the raw recorded audio clip for playback (available until 7-day retention expiry)."""
+    from pathlib import Path
+
+    chunk = request.app.state.db.get_chunk(chunk_id)
+    if not chunk or not chunk.audio_path:
+        raise HTTPException(status_code=404, detail="Audio chunk not found or already expired")
+
+    audio_path = Path(chunk.audio_path)
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="Audio file no longer exists on disk")
+
+    media_type = chunk.mime_type or (
+        "audio/mp4" if audio_path.suffix.lower() == ".m4a" else "audio/wav"
+    )
+    return FileResponse(
+        path=audio_path,
+        media_type=media_type,
+        filename=audio_path.name,
+    )
+
+
+@router.post("/v1/forget", dependencies=[Depends(require_api_key)])
+async def forget_recent_audio(
+    request: Request,
+    body: ForgetRequest,
+) -> dict[str, object]:
+    """One-tap privacy Forget: permanently remove audio, transcripts & handoffs from last N minutes."""
+    deleted_count, audio_paths = request.app.state.db.forget_recent(minutes=body.minutes)
+    files_removed = sum(
+        1 for p in audio_paths if request.app.state.audio_store.delete_file(p)
+    )
+    return {
+        "forgotten_minutes": body.minutes,
+        "deleted_chunks": deleted_count,
+        "deleted_audio_files": files_removed,
+    }
+
+
+@router.get("/v1/chunks/{chunk_id}", dependencies=[Depends(require_api_key)])
+async def get_chunk_status(request: Request, chunk_id: str) -> dict[str, object]:
+    chunk = request.app.state.db.get_chunk(chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Chunk not found")
+    return chunk.model_dump(mode="json")
+
+
+@router.get("/v1/transcripts", dependencies=[Depends(require_api_key)])
+async def list_transcripts(
+    request: Request,
+    limit: int = 20,
+    self_only: bool = False,
+    query: str | None = None,
+) -> dict[str, object]:
+    db = request.app.state.db
+    transcripts = db.list_transcripts(limit=max(1, min(limit, 100)), self_only=self_only, query=query)
+    items = []
+    for tr in transcripts:
+        analysis = db.get_analysis_for_transcript(tr.transcript_id)
+        items.append(
+            {
+                "transcript": tr.model_dump(mode="json"),
+                "analysis": analysis.model_dump(mode="json") if analysis else None,
+            }
+        )
+    return {"items": items}
+
+
+@router.get("/v1/handoffs", dependencies=[Depends(require_api_key)])
+async def list_handoffs(
+    request: Request,
+    action_tier: ActionTier | None = None,
+    approval_state: ApprovalState | None = None,
+    limit: int = 50,
+) -> dict[str, object]:
+    handoffs = request.app.state.db.list_handoffs(
+        action_tier=action_tier,
+        approval_state=approval_state,
+        limit=max(1, min(limit, 100)),
+    )
+    return {"items": [h.model_dump(mode="json") for h in handoffs]}
+
+
+@router.post("/v1/handoffs/{handoff_id}/approve", dependencies=[Depends(require_api_key)])
+async def approve_handoff(request: Request, handoff_id: str) -> dict[str, object]:
+    """Android one-tap approval unlocking Tier 3 commit_action for MCP execution."""
+    import asyncio
+
+    updated = request.app.state.db.update_handoff_approval(handoff_id, ApprovalState.APPROVED)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    notifier = getattr(request.app.state, "webhook_notifier", None)
+    if notifier is not None and notifier.enabled:
+        asyncio.create_task(notifier.notify(updated))
+    duet_bridge = getattr(request.app.state, "duet_bridge", None)
+    if duet_bridge is not None and duet_bridge.enabled:
+        asyncio.create_task(duet_bridge.notify(updated))
+    return updated.model_dump(mode="json")
+
+
+@router.post("/v1/handoffs/{handoff_id}/reject", dependencies=[Depends(require_api_key)])
+async def reject_handoff(request: Request, handoff_id: str) -> dict[str, object]:
+    """Android one-tap rejection cancelling Tier 3 commit_action."""
+    updated = request.app.state.db.update_handoff_approval(handoff_id, ApprovalState.REJECTED)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    return updated.model_dump(mode="json")
+
+
+@router.post("/v1/handoffs/{handoff_id}/run-prep", dependencies=[Depends(require_api_key)])
+async def run_proactive_prep_now(request: Request, handoff_id: str) -> dict[str, object]:
+    """Trigger read-only Claude CLI research on demand for a Tier 2 proactive_prep handoff."""
+    runner = request.app.state.proactive_runner
+    try:
+        updated = await runner.run_for_handoff(handoff_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    return updated.model_dump(mode="json")
+
+
+@router.get("/v1/duet-bridge/status", dependencies=[Depends(require_api_key)])
+async def get_duet_bridge_status(request: Request) -> dict[str, object]:
+    """Inspect live health of the direct macOS Claude Duet bridge."""
+    duet_bridge = getattr(request.app.state, "duet_bridge", None)
+    if duet_bridge is None:
+        return {"enabled": False, "ok": False, "reason": "not_configured"}
+    return await duet_bridge.check_health()
+
+
+@router.post("/v1/handoffs/{handoff_id}/push-duet", dependencies=[Depends(require_api_key)])
+async def push_handoff_to_duet_now(request: Request, handoff_id: str) -> dict[str, object]:
+    """Directly push an eligible Tier 2 or approved Tier 3 handoff into Claude Duet."""
+    handoff = request.app.state.db.get_handoff(handoff_id)
+    if not handoff:
+        raise HTTPException(status_code=404, detail="Handoff not found")
+    if (
+        handoff.action_tier == ActionTier.COMMIT_ACTION
+        and handoff.approval_state != ApprovalState.APPROVED
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Tier 3 commit_action requires user approval before pushing to Claude Duet",
+        )
+    duet_bridge = getattr(request.app.state, "duet_bridge", None)
+    if duet_bridge is None or not duet_bridge.enabled:
+        raise HTTPException(status_code=503, detail="Claude Duet direct bridge is not enabled")
+    result = await duet_bridge.notify(handoff, force=True)
+    return {"handoff_id": handoff_id, "delivery": result.to_dict()}
+
+
+@router.get("/v1/memory/speech", dependencies=[Depends(require_api_key)])
+async def get_speech_memory_status(request: Request, limit: int = 30) -> dict[str, object]:
+    """Return learned adaptive speech memory terms and Week-1 calibration progress."""
+    db = request.app.state.db
+    terms = db.list_speech_memory_terms(limit=max(1, min(limit, 100)))
+    corrections = db.list_corrections(limit=200)
+    self_profile = db.get_self_voice_profile()
+    return {
+        "terms": [t.model_dump(mode="json") for t in terms],
+        "total_corrections": len(corrections),
+        "ground_truth_samples": len({c.chunk_id for c in corrections}),
+        "self_voice_enrolled": self_profile is not None,
+        "self_voice_seconds": self_profile.sample_duration_seconds if self_profile else 0.0,
+    }
+
+
+@router.post(
+    "/v1/transcripts/{transcript_id}/calibrate",
+    dependencies=[Depends(require_api_key)],
+)
+async def calibrate_transcript(
+    request: Request,
+    transcript_id: str,
+    body: CalibrateTranscriptRequest,
+) -> dict[str, object]:
+    """Week-1 Calibration: learn confused Korean terms & adaptively refine self voiceprint."""
+    from pathlib import Path
+
+    db = request.app.state.db
+    tr = db.get_transcript(transcript_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Transcript not found")
+
+    original_text = tr.full_text
+    corrected_text = body.corrected_text.strip() if body.corrected_text is not None else original_text
+    pairs = extract_correction_pairs(original_text, corrected_text)
+
+    learned_terms = []
+    for pair in pairs:
+        learned = db.learn_speech_term(
+            pair.right,
+            confused_form=pair.wrong,
+            weight_delta=1.5,
+            source="correction",
+        )
+        learned_terms.append(learned.model_dump(mode="json"))
+
+    correction = TranscriptCorrection(
+        correction_id=f"cor_{uuid.uuid4().hex[:12]}",
+        transcript_id=tr.transcript_id,
+        chunk_id=tr.chunk_id,
+        original_text=original_text,
+        corrected_text=corrected_text,
+        diff_pairs=[{"wrong": p.wrong, "right": p.right} for p in pairs],
+        is_self_confirmed=body.is_self_confirmed,
+    )
+    db.save_correction(correction)
+
+    updated_tr = db.update_transcript_text_and_self(
+        transcript_id,
+        full_text=corrected_text,
+        has_self_speech=body.is_self_confirmed,
+    )
+
+    voiceprint_updated = False
+    if body.is_self_confirmed is True:
+        chunk = db.get_chunk(tr.chunk_id)
+        if chunk and chunk.audio_path and Path(chunk.audio_path).exists():
+            try:
+                emb, dur = request.app.state.speaker_verifier.extract_from_audio(Path(chunk.audio_path))
+                target_profile_id = f"self_{chunk.device_type.value}"
+                all_profiles = db.list_voice_profiles()
+                matching_profile = next(
+                    (
+                        p
+                        for p in all_profiles
+                        if p.profile_id == target_profile_id and len(p.embedding) == len(emb)
+                    ),
+                    None,
+                ) or next(
+                    (p for p in all_profiles if p.is_self and len(p.embedding) == len(emb)),
+                    None,
+                )
+                now = utc_now()
+                if matching_profile is None:
+                    db.upsert_voice_profile(
+                        VoiceProfile(
+                            profile_id=target_profile_id,
+                            label=f"self ({chunk.device_type.value})",
+                            is_self=True,
+                            sample_duration_seconds=round(dur, 3),
+                            embedding=emb.tolist(),
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                else:
+                    blended, total_secs = blend_voiceprint(
+                        matching_profile.embedding,
+                        matching_profile.sample_duration_seconds,
+                        emb,
+                        dur,
+                    )
+                    db.upsert_voice_profile(
+                        VoiceProfile(
+                            profile_id=matching_profile.profile_id,
+                            label=matching_profile.label,
+                            is_self=True,
+                            sample_duration_seconds=total_secs,
+                            embedding=blended,
+                            created_at=matching_profile.created_at,
+                            updated_at=now,
+                        )
+                    )
+                voiceprint_updated = True
+            except AudioTooShortError:
+                pass
+
+    return {
+        "correction_id": correction.correction_id,
+        "learned_pairs": correction.diff_pairs,
+        "learned_terms": learned_terms,
+        "voiceprint_updated": voiceprint_updated,
+        "transcript": updated_tr.model_dump(mode="json") if updated_tr else None,
+    }
+
+
+@router.post(
+    "/v1/transcripts/{transcript_id}/retranscribe",
+    dependencies=[Depends(require_api_key)],
+)
+async def retranscribe_with_memory(request: Request, transcript_id: str) -> dict[str, object]:
+    """Re-run STT on an existing audio chunk using the latest Adaptive Speech Memory."""
+    db = request.app.state.db
+    tr = db.get_transcript(transcript_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Transcript not found")
+
+    chunk = db.get_chunk(tr.chunk_id)
+    if not chunk or not chunk.audio_path:
+        raise HTTPException(status_code=404, detail="Original audio already expired or missing")
+
+    new_tr = await request.app.state.processor.process_chunk(tr.chunk_id, bypass_pre_gate=True)
+    if not new_tr:
+        raise HTTPException(status_code=500, detail="Retranscription failed")
+
+    return {
+        "active_memory_terms": [t.term for t in db.list_speech_memory_terms(limit=25)],
+        "transcript": new_tr.model_dump(mode="json"),
+    }

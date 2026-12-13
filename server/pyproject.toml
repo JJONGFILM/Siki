@@ -1,0 +1,51 @@
+[project]
+name = "siki-server"
+version = "0.1.0"
+description = "Self-hostable Korean ambient voice intelligence & MCP agent hub"
+requires-python = ">=3.11,<3.14"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.17",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.28.0",
+    "numpy>=1.26.0",
+    "mcp>=2.0.0,<3.0.0",
+]
+
+[project.optional-dependencies]
+stt-local = [
+    "faster-whisper>=1.1.0",
+    "av<17",
+    "sherpa-onnx>=2.0.0",
+]
+stt-mlx = [
+    "mlx-whisper>=0.4.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/siki"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]

@@ -1,0 +1,8 @@
+Siki
+Copyright 2026 Siki Contributors
+
+This product includes software and architectural inspiration from open-source
+projects under permissive licenses:
+- k2-fsa/sherpa-onnx (Apache License 2.0) — on-device VAD & speaker embedding runtime patterns
+- BasedHardware/omi (MIT License) — ambient capture UX, speaker matching policy & MCP patterns
+- SimpleOpenSoftware/chronicle (MIT License) — self-hosted capture durability & state-machine separation
