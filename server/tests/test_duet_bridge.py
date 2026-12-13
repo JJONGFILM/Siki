@@ -329,3 +329,90 @@ def test_vague_fragment_downgraded_from_proactive_prep_to_record(tmp_path: Path)
         },
     )
     assert out_real.handoffs[0].action_tier == ActionTier.PROACTIVE_PREP
+
+    # 4) Casual travel proposal with clear destination ("다음 주에 도쿄 가자고.") triggers proactive_prep
+    tr_tokyo = Transcript(
+        transcript_id="tr_tokyo_1",
+        chunk_id="chk_4",
+        session_id="sess_1",
+        stt_engine="gemini",
+        language="ko",
+        kind=ConversationKind.MONOLOGUE,
+        full_text="다음 주에 도쿄 가자고.",
+        has_self_speech=True,
+        segments=[],
+    )
+    out_tokyo = engine._analyze_passthrough(tr_tokyo, AnalysisMode.PASSTHROUGH)
+    assert any(h.action_tier == ActionTier.PROACTIVE_PREP for h in out_tokyo.handoffs)
+    assert out_tokyo.handoffs[0].structured_payload.get("topic") == "travel"
+
+
+@pytest.mark.asyncio
+async def test_duet_bridge_topic_channel_routing_and_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("siki.analysis.duet_bridge.sys.platform", "darwin")
+    capture = tmp_path / "routed.jsonl"
+
+    # Mock bridge that accepts #여행 and #siki, but reports channel_window_not_found for #쇼핑
+    script = tmp_path / "mock-routed-bridge"
+    script.write_text(
+        f"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+channel = args[args.index("--channel") + 1] if "--channel" in args else "siki"
+msg = sys.stdin.read()
+with open({str(capture)!r}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"channel": channel, "message": msg}}, ensure_ascii=False) + "\\n")
+if channel == "쇼핑":
+    print(json.dumps({{
+        "ok": False, "reason": "channel_window_not_found",
+        "trusted": True, "duet_running": True, "channel": channel, "sent": False, "elapsed_ms": 15
+    }}))
+    sys.exit(4)
+print(json.dumps({{
+    "ok": True, "trusted": True, "duet_running": True, "channel": channel,
+    "window_title": channel, "sent": True, "elapsed_ms": 30
+}}))
+""",
+        encoding="utf-8",
+    )
+    os.chmod(script, os.stat(script).st_mode | stat.S_IXUSR)
+
+    settings = SikiSettings(
+        data_dir=tmp_path,
+        duet_bridge_enabled=True,
+        duet_bridge_channel="siki",
+        duet_bridge_channel_routes="travel=여행,work=업무,shopping=쇼핑,life=일상",
+        duet_bridge_binary=str(script),
+    )
+    bridge = ClaudeDuetMacBridge(settings)
+
+    # 1) Travel routes directly to #여행 with independent-topic guard
+    h_travel = build_handoff_envelope(
+        transcript_id="tr_r1",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="다음 주 도쿄 항공권과 숙소 조사",
+        source_excerpt="다음 주에 도쿄 가자고.",
+        structured_payload={"topic": "travel"},
+    )
+    r_travel = await bridge.notify(h_travel)
+    assert r_travel.ok and r_travel.sent and r_travel.channel == "여행" and r_travel.topic == "travel"
+
+    # 2) Shopping tries #쇼핑 first, then cleanly falls back to #siki when #쇼핑 is missing
+    h_shop = build_handoff_envelope(
+        transcript_id="tr_r2",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="서비니 잠옷 어디서 사면 좋을지 비교",
+        source_excerpt="서비니 잠옷 사려고 하는데 어디서 사면 좋을까?",
+    )
+    r_shop = await bridge.notify(h_shop)
+    assert r_shop.ok and r_shop.sent and r_shop.channel == "siki" and r_shop.topic == "shopping"
+
+    events = [json.loads(line) for line in capture.read_text(encoding="utf-8").splitlines()]
+    assert [e["channel"] for e in events] == ["여행", "쇼핑", "siki"]
+    assert "이전 대화와 무관한 새 주제라면" in events[0]["message"]
+    assert "#여행" in events[0]["message"]
+    assert "#siki" in events[2]["message"]

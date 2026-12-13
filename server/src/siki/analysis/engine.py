@@ -41,9 +41,9 @@ _COMMIT_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 _PROACTIVE_PATTERNS = re.compile(
-    r"(갈까\??|가볼까\??|찾아봐야|알아봐야|알아봐|비교해봐야|어떨까\??|사볼까\??|읽어봐야|여행이나|"
-    r"찾아\s*줘|찾아줘|찾아봐\s*줘|추천해\s*줘|추천해줘|추천\s*좀|맛집\s*좀|식당\s*좀|검색해\s*줘|"
-    r"조사해\s*줘|조사가\s*필요|조사해야|필요하겠다|알려\s*줘|어디가\s*좋|뭐가\s*좋)",
+    r"(갈까\??|가볼까\??|가자고|가자\b|찾아봐야|알아봐야|알아봐|비교해봐야|어떨까\??|사볼까\??|읽어봐야|"
+    r"여행이나|여행\s*갈|찾아\s*줘|찾아줘|찾아봐\s*줘|추천해\s*줘|추천해줘|추천\s*좀|맛집\s*좀|식당\s*좀|"
+    r"검색해\s*줘|조사해\s*줘|조사가\s*필요|조사해야|필요하겠다|알려\s*줘|어디가\s*좋|뭐가\s*좋)",
     re.IGNORECASE,
 )
 _SCHEDULE_PATTERNS = re.compile(
@@ -57,6 +57,55 @@ _VAGUE_PREP_PATTERNS = re.compile(
     r"구체적인\s*(?:상품명|대상|내용|정보)이\s*없|무엇을\s*(?:살|말|찾|조사)|의미를\s*파악할\s*수\s*없)",
     re.IGNORECASE,
 )
+
+VALID_HANDOFF_TOPICS = frozenset({"travel", "work", "shopping", "life", "general"})
+
+_TOPIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "travel",
+        re.compile(
+            r"(여행|도쿄|오사카|교토|후쿠오카|일본|제주|부산|강릉|유럽|미국|태국|베트남|"
+            r"항공권|비행기|호텔|숙소|에어비앤비|여권|환전|패스|신칸센|공항|렌터카)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "work",
+        re.compile(
+            r"(개발|서버|코드|배포|커밋|깃허브|github|mcp|api|클로드|claude|에이전트|자동화|"
+            r"셀러\s*센터|쇼피|shopee|쿠팡\s*윙|스마트스토어|마케팅|광고|회의|미팅|지원사업|"
+            r"사업계획|클라이언트|보안|기획|제안서|계약|세금|발주|정산|검수)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "shopping",
+        re.compile(
+            r"(사려고|사볼까|살까|구매|쇼핑|어디서\s*사|어디가\s*싸|가격\s*비교|쿠팡|네이버\s*쇼핑|"
+            r"잠옷|옷|신발|가방|선물|장난감|제품|리뷰|추천\s*템|교환|환불|배송|주문)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "life",
+        re.compile(
+            r"(산책|공원|나들이|맛집|식당|카페|점심|저녁|브런치|병원|약국|소아과|치과|미용실|"
+            r"가족|아이|아기|유모차|키즈|어린이집|유치원|학교|주말|강남역|동탄)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+
+def infer_handoff_topic(text: str, instruction: str = "") -> str:
+    """Classify a handoff into a coarse topic bucket for multi-channel agent routing."""
+    combined = f"{text}\n{instruction}".strip()
+    if not combined:
+        return "general"
+    for topic, pattern in _TOPIC_PATTERNS:
+        if pattern.search(combined):
+            return topic
+    return "general"
 
 
 def extract_json_object(raw: str) -> dict:
@@ -157,14 +206,20 @@ class AnalysisEngine:
             "schedule_items([{title, start_iso, location, source_excerpt}]), "
             "task_items([{title, due_iso, notes, source_excerpt}]), "
             "handoffs([{target_agent: claude_duet|dot|grok_bot|pickle|any, "
-            "action_tier: record|proactive_prep|commit_action, instruction, source_excerpt}]). "
-            "중요한 잡음 방지 규칙: 일상 잡담, 감탄사, 한두 단어 조각, 단순 확인 질문('40분에 출발?'), "
-            "농담·하소연, 무엇을 조사할지 문맥이 불충분해 추측해야 하는 발화는 "
+            "action_tier: record|proactive_prep|commit_action, "
+            "topic: travel|work|shopping|life|general, instruction, source_excerpt}]). "
+            "topic은 여행(travel)·업무/개발(work)·쇼핑/구매(shopping)·"
+            "가족/식당/외출/생활(life)·그 외(general) 중 가장 알맞은 하나를 고르세요. "
+            "중요한 잡음 방지 규칙: 일상 잡담, 감탄사, 한두 단어 조각('이따가', '한 2시쯤', 'frutti'), "
+            "단순 확인 질문('40분에 출발?'), 농담·하소연, 대상 자체가 전혀 없는 파편은 "
             "절대 proactive_prep을 만들지 말고 handoffs를 빈 배열([])로 두거나 "
             "꼭 기록할 내용만 record로 남기세요. "
-            "proactive_prep(실행 금지·조사만, target_agent=claude_duet)은 "
-            "구체적인 대상(장소·상품·여행지·책·인물·주제)이 명확하고 "
-            "실제로 조사·비교·추천·사실 확인이 도움이 될 때만 생성하세요. "
+            "반면 proactive_prep(실행 금지·조사/선제 제안 전용, target_agent=claude_duet)은 "
+            "1) 명시적 조사·추천 요청('강남역 맛집 찾아줘', '동탄 산책 코스 찾아봐'), 또는 "
+            "2) 구체적인 여행지·장소·상품·책·주제가 담긴 가벼운 계획·제안·아이디어"
+            "('다음 주에 도쿄 가자고', '제주도 여행이나 갈까', '저 책 나중에 읽어봐야지')일 때 "
+            "반드시 생성하세요! 날짜·동행자 등 세부 조건이 빠져 있어도 여행지/대상이 명확하면 "
+            "항공권·숙소·날씨·추천 후보를 미리 조사해 제안할 수 있게 proactive_prep으로 만드세요. "
             "실제 예약·결제·주문·문자/이메일 발송·타인 초대처럼 명확한 실세계 실행 요청은 "
             "반드시 commit_action(예약/주문/결제는 target_agent=pickle)으로 분류하세요."
         )
@@ -197,6 +252,13 @@ class AnalysisEngine:
             ):
                 tier = ActionTier.RECORD
 
+            raw_topic = str(item.get("topic", "")).strip().lower()
+            topic = (
+                raw_topic
+                if raw_topic in VALID_HANDOFF_TOPICS
+                else infer_handoff_topic(source_excerpt, instruction)
+            )
+
             agent = (
                 TargetAgent(raw_agent)
                 if raw_agent in {a.value for a in TargetAgent}
@@ -209,6 +271,7 @@ class AnalysisEngine:
                     target_agent=agent,
                     instruction=instruction,
                     source_excerpt=source_excerpt,
+                    structured_payload={"topic": topic},
                 )
             )
         has_commit = any(h.action_tier == ActionTier.COMMIT_ACTION for h in handoffs)
@@ -310,7 +373,10 @@ class AnalysisEngine:
                         target_agent=TargetAgent.CLAUDE_DUET,
                         instruction=prep_instruction,
                         source_excerpt=sentence,
-                        structured_payload={"mode": "research_and_propose_only"},
+                        structured_payload={
+                            "mode": "research_and_propose_only",
+                            "topic": infer_handoff_topic(sentence),
+                        },
                     )
                 )
 
@@ -347,7 +413,10 @@ class AnalysisEngine:
             "schedule_items([{title, start_iso, location, source_excerpt}]), "
             "task_items([{title, due_iso, notes, source_excerpt}]), "
             "handoffs([{target_agent: claude_duet|dot|grok_bot|pickle|any, "
-            "action_tier: record|proactive_prep|commit_action, instruction, source_excerpt}]). "
+            "action_tier: record|proactive_prep|commit_action, "
+            "topic: travel|work|shopping|life|general, instruction, source_excerpt}]). "
+            "topic은 여행(travel)·업무/개발(work)·쇼핑/구매(shopping)·"
+            "가족/식당/외출/생활(life)·그 외(general) 중 가장 알맞은 하나를 고르세요. "
             "가벼운 언급·아이디어는 proactive_prep(실행 금지·조사만), "
             "실제 예약·결제·메시지 발송·타인 초대는 반드시 commit_action으로 분류하세요."
         )
@@ -369,26 +438,4 @@ class AnalysisEngine:
             content = resp.json()["choices"][0]["message"]["content"]
             parsed = json.loads(content)
 
-        handoffs = [
-            build_handoff_envelope(
-                transcript_id=transcript.transcript_id,
-                action_tier=ActionTier(item.get("action_tier", "record")),
-                target_agent=TargetAgent(item.get("target_agent", "any")),
-                instruction=str(item.get("instruction", "")),
-                source_excerpt=str(item.get("source_excerpt", "")),
-            )
-            for item in parsed.get("handoffs", [])
-            if item.get("instruction")
-        ]
-        has_commit = any(h.action_tier == ActionTier.COMMIT_ACTION for h in handoffs)
-        context = AnalyzedContext(
-            analysis_id=f"an_{uuid.uuid4().hex[:12]}",
-            transcript_id=transcript.transcript_id,
-            analysis_mode=mode,
-            summary=str(parsed.get("summary", transcript.full_text[:160])),
-            entities=[str(e) for e in parsed.get("entities", [])],
-            schedule_items=[ScheduleItem(**i) for i in parsed.get("schedule_items", []) if i.get("title")],
-            task_items=[TaskItem(**i) for i in parsed.get("task_items", []) if i.get("title")],
-            sensitivity_level=SensitivityLevel.HIGH if has_commit else SensitivityLevel.LOW,
-        )
-        return AnalysisOutput(context=context, handoffs=handoffs)
+        return self._parse_structured_output(transcript, mode, parsed)

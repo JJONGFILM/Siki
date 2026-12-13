@@ -74,6 +74,7 @@ class SikiSettings(BaseSettings):
     # Optional macOS direct bridge to push real-time handoffs into Claude Duet (#siki)
     duet_bridge_enabled: bool = False
     duet_bridge_channel: str = "siki"
+    duet_bridge_channel_routes: str = ""
     duet_bridge_binary: str = ""
     duet_bridge_allow_switch: bool = True
 

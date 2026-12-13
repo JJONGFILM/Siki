@@ -11,6 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from siki.analysis.engine import VALID_HANDOFF_TOPICS, infer_handoff_topic
 from siki.config import SikiSettings
 from siki.domain.models import ActionTier, AgentHandoffEnvelope, ApprovalState
 
@@ -21,12 +22,50 @@ _LOW_SIGNAL_HINTS = re.compile(
     re.IGNORECASE,
 )
 
+_TOPIC_LABELS: dict[str, str] = {
+    "travel": "✈️ 여행 브리핑",
+    "work": "💼 업무 브리핑",
+    "shopping": "🛍 쇼핑 브리핑",
+    "life": "🏡 일상 브리핑",
+    "general": "🔎 조사/브리핑",
+}
+
+
+def parse_channel_routes(raw: str) -> dict[str, str]:
+    """Parse `SIKI_DUET_BRIDGE_CHANNEL_ROUTES` (CSV `k=v,...` or JSON object)."""
+    text = raw.strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            loaded = json.loads(text)
+            if isinstance(loaded, dict):
+                return {
+                    str(k).strip().lower(): str(v).strip().lstrip("#")
+                    for k, v in loaded.items()
+                    if str(k).strip() and str(v).strip()
+                }
+        except json.JSONDecodeError:
+            logger.warning("Invalid JSON in duet_bridge_channel_routes; ignoring")
+            return {}
+    routes: dict[str, str] = {}
+    for entry in text.split(","):
+        if "=" not in entry:
+            continue
+        k, v = entry.split("=", 1)
+        key = k.strip().lower()
+        val = v.strip().lstrip("#")
+        if key and val:
+            routes[key] = val
+    return routes
+
 
 @dataclass
 class DuetBridgeDeliveryResult:
     ok: bool
     reason: str | None = None
     channel: str = ""
+    topic: str = "general"
     window_title: str | None = None
     trusted: bool = False
     duet_running: bool = False
@@ -38,6 +77,7 @@ class DuetBridgeDeliveryResult:
             "ok": self.ok,
             "reason": self.reason,
             "channel": self.channel,
+            "topic": self.topic,
             "window_title": self.window_title,
             "trusted": self.trusted,
             "duet_running": self.duet_running,
@@ -108,8 +148,31 @@ class ClaudeDuetMacBridge:
 
         return True, None
 
-    def format_message(self, handoff: AgentHandoffEnvelope) -> str:
-        channel_tag = f"#{self.settings.duet_bridge_channel.strip() or 'siki'}"
+    def resolve_channel(self, handoff: AgentHandoffEnvelope) -> tuple[str, str]:
+        """Resolve `(topic, target_channel)` from handoff metadata and configured channel routes."""
+        default_channel = self.settings.duet_bridge_channel.strip().lstrip("#") or "siki"
+        raw_topic = str(handoff.structured_payload.get("topic", "")).strip().lower()
+        topic = (
+            raw_topic
+            if raw_topic in VALID_HANDOFF_TOPICS
+            else infer_handoff_topic(handoff.source_excerpt, handoff.instruction)
+        )
+        routes = parse_channel_routes(self.settings.duet_bridge_channel_routes)
+        target_channel = routes.get(topic) or routes.get("default") or default_channel
+        return topic, target_channel
+
+    def format_message(
+        self,
+        handoff: AgentHandoffEnvelope,
+        *,
+        channel: str | None = None,
+        topic: str | None = None,
+    ) -> str:
+        resolved_topic, resolved_channel = self.resolve_channel(handoff)
+        final_topic = topic or resolved_topic
+        final_channel = (channel or resolved_channel).strip().lstrip("#") or "siki"
+        channel_tag = f"#{final_channel}"
+        topic_label = _TOPIC_LABELS.get(final_topic, _TOPIC_LABELS["general"])
         excerpt = handoff.source_excerpt.strip().replace("\n", " ")
         instruction = handoff.instruction.strip()
 
@@ -119,15 +182,17 @@ class ClaudeDuetMacBridge:
                 f"사용자가 Android 앱에서 원탭 승인한 실행 건이야.\n"
                 f"• 요청: {instruction}\n"
                 f"• 발화 원문: \"{excerpt}\"\n\n"
+                f"이전 대화와 무관한 새 건이라면 앞 맥락은 무시하고 이 요청만 독립적으로 처리해 줘.\n"
                 f"Siki MCP `claim_approved_handoff(handoff_id=\"{handoff.handoff_id}\")`로 수령한 뒤 "
                 f"처리하거나 필요한 다음 안내를 여기 {channel_tag}에 바로 답해 줘."
             )
 
         return (
-            f"[Siki 실시간 전달 · 조사/브리핑] (ID: {handoff.handoff_id})\n"
+            f"[Siki 실시간 전달 · {topic_label}] (ID: {handoff.handoff_id})\n"
             f"방금 녹음에서 먼저 조사해 두면 좋을 내용이 잡혔어.\n"
             f"• 요청: {instruction}\n"
             f"• 발화 원문: \"{excerpt}\"\n\n"
+            f"이전 대화와 무관한 새 주제라면 앞 맥락은 무시하고 이 요청만 독립적으로 조사해 줘.\n"
             f"예약·결제·발송 같은 실세계 실행은 절대 하지 말고, 바로 조사해서 핵심 후보/정리를 "
             f"여기 {channel_tag}에 먼저 알려 줘. 정리가 끝나면 Siki MCP "
             f"`report_prep_result(handoff_id=\"{handoff.handoff_id}\", result_summary=...)`로도 저장해 줘."
@@ -208,6 +273,7 @@ class ClaudeDuetMacBridge:
                 payload = {"ok": False, "reason": err}
             payload["enabled"] = True
             payload["binary_path"] = str(binary)
+            payload["channel_routes"] = parse_channel_routes(self.settings.duet_bridge_channel_routes)
             return payload
         except Exception as exc:
             return {
@@ -218,28 +284,15 @@ class ClaudeDuetMacBridge:
                 "binary_path": str(binary),
             }
 
-    async def notify(
+    async def _deliver_to_channel(
         self,
+        binary: Path,
         handoff: AgentHandoffEnvelope,
         *,
-        force: bool = False,
+        channel: str,
+        topic: str,
     ) -> DuetBridgeDeliveryResult:
-        channel = self.settings.duet_bridge_channel.strip() or "siki"
-        if not self.settings.duet_bridge_enabled:
-            return DuetBridgeDeliveryResult(ok=False, reason="disabled", channel=channel)
-        if sys.platform != "darwin":
-            return DuetBridgeDeliveryResult(ok=False, reason="unsupported_os", channel=channel)
-
-        eligible, skip_reason = self.is_eligible(handoff, force=force)
-        if not eligible:
-            return DuetBridgeDeliveryResult(ok=False, reason=skip_reason, channel=channel)
-
-        binary = self.resolve_binary()
-        if binary is None:
-            logger.warning("Claude Duet bridge enabled, but binary not found")
-            return DuetBridgeDeliveryResult(ok=False, reason="binary_not_found", channel=channel)
-
-        message = self.format_message(handoff)
+        message = self.format_message(handoff, channel=channel, topic=topic)
         args = [
             "--channel",
             channel,
@@ -249,43 +302,100 @@ class ClaudeDuetMacBridge:
         if self.settings.duet_bridge_allow_switch:
             args.append("--allow-switch")
 
+        data, err = await self._invoke_bridge(
+            binary,
+            args,
+            message=message,
+            timeout=18.0,
+        )
+        return DuetBridgeDeliveryResult(
+            ok=bool(data.get("ok")),
+            reason=str(data["reason"]) if data.get("reason") else (err or None),
+            channel=str(data.get("channel") or channel),
+            topic=topic,
+            window_title=str(data["window_title"]) if data.get("window_title") else None,
+            trusted=bool(data.get("trusted")),
+            duet_running=bool(data.get("duet_running")),
+            sent=bool(data.get("sent")),
+            elapsed_ms=int(data.get("elapsed_ms") or 0),
+        )
+
+    async def notify(
+        self,
+        handoff: AgentHandoffEnvelope,
+        *,
+        force: bool = False,
+    ) -> DuetBridgeDeliveryResult:
+        default_channel = self.settings.duet_bridge_channel.strip().lstrip("#") or "siki"
+        topic, target_channel = self.resolve_channel(handoff)
+        if not self.settings.duet_bridge_enabled:
+            return DuetBridgeDeliveryResult(
+                ok=False, reason="disabled", channel=target_channel, topic=topic
+            )
+        if sys.platform != "darwin":
+            return DuetBridgeDeliveryResult(
+                ok=False, reason="unsupported_os", channel=target_channel, topic=topic
+            )
+
+        eligible, skip_reason = self.is_eligible(handoff, force=force)
+        if not eligible:
+            return DuetBridgeDeliveryResult(
+                ok=False, reason=skip_reason, channel=target_channel, topic=topic
+            )
+
+        binary = self.resolve_binary()
+        if binary is None:
+            logger.warning("Claude Duet bridge enabled, but binary not found")
+            return DuetBridgeDeliveryResult(
+                ok=False, reason="binary_not_found", channel=target_channel, topic=topic
+            )
+
         async with self._lock:
             if not force and handoff.handoff_id in self._notified_ids:
-                return DuetBridgeDeliveryResult(ok=False, reason="already_delivered", channel=channel)
+                return DuetBridgeDeliveryResult(
+                    ok=False, reason="already_delivered", channel=target_channel, topic=topic
+                )
 
             try:
-                data, err = await self._invoke_bridge(
+                result = await self._deliver_to_channel(
                     binary,
-                    args,
-                    message=message,
-                    timeout=18.0,
+                    handoff,
+                    channel=target_channel,
+                    topic=topic,
                 )
-                result = DuetBridgeDeliveryResult(
-                    ok=bool(data.get("ok")),
-                    reason=(
-                        str(data["reason"])
-                        if data.get("reason")
-                        else (err or None)
-                    ),
-                    channel=str(data.get("channel") or channel),
-                    window_title=str(data["window_title"]) if data.get("window_title") else None,
-                    trusted=bool(data.get("trusted")),
-                    duet_running=bool(data.get("duet_running")),
-                    sent=bool(data.get("sent")),
-                    elapsed_ms=int(data.get("elapsed_ms") or 0),
-                )
+                # Graceful fallback: if topic channel does not exist in Duet yet, deliver to default channel
+                if (
+                    not result.ok
+                    and result.reason == "channel_window_not_found"
+                    and target_channel != default_channel
+                ):
+                    logger.info(
+                        "Topic channel #%s not found in Claude Duet; falling back to #%s for %s",
+                        target_channel,
+                        default_channel,
+                        handoff.handoff_id,
+                    )
+                    result = await self._deliver_to_channel(
+                        binary,
+                        handoff,
+                        channel=default_channel,
+                        topic=topic,
+                    )
+
                 if result.ok and result.sent:
                     self._notified_ids.add(handoff.handoff_id)
                     logger.info(
-                        "Delivered real-time handoff %s directly to Claude Duet #%s (%dms)",
+                        "Delivered real-time handoff %s (topic=%s) directly to Claude Duet #%s (%dms)",
                         handoff.handoff_id,
+                        topic,
                         result.channel,
                         result.elapsed_ms,
                     )
                 else:
                     logger.warning(
-                        "Claude Duet direct bridge skipped/failed for %s: %s",
+                        "Claude Duet direct bridge skipped/failed for %s (#%s): %s",
                         handoff.handoff_id,
+                        result.channel,
                         result.reason,
                     )
                 return result
@@ -294,5 +404,6 @@ class ClaudeDuetMacBridge:
                 return DuetBridgeDeliveryResult(
                     ok=False,
                     reason=f"subprocess_error: {exc}",
-                    channel=channel,
+                    channel=target_channel,
+                    topic=topic,
                 )

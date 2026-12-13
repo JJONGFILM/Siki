@@ -144,18 +144,15 @@ func isComposerEmpty(_ composer: AXUIElement, channel: String) -> (empty: Bool, 
 
 func windowMatchesChannel(_ window: AXUIElement, channel: String) -> Bool {
     let want = channel.lowercased()
-    let title = normalizeChannelText(axString(window, kAXTitleAttribute) ?? "")
-    if title == want || title == "#\(want)" {
-        return true
-    }
     if let composer = findComposer(in: window) {
         let desc = normalizeChannelText(axString(composer, kAXDescriptionAttribute) ?? "")
         let placeholder = normalizeChannelText(axString(composer, "AXPlaceholderValue") ?? "")
-        if desc.contains("#\(want)") || placeholder.contains("#\(want)") {
-            return true
+        if !desc.isEmpty || !placeholder.isEmpty {
+            return desc.contains("#\(want)") || placeholder.contains("#\(want)")
         }
     }
-    return false
+    let title = normalizeChannelText(axString(window, kAXTitleAttribute) ?? "")
+    return title == want || title == "#\(want)"
 }
 
 func getDuetWindows(_ appElem: AXUIElement) -> [AXUIElement] {
@@ -166,7 +163,19 @@ func getDuetWindows(_ appElem: AXUIElement) -> [AXUIElement] {
     return wins
 }
 
-func tryOpenChannelFromSidebar(_ appElem: AXUIElement, channel: String) -> Bool {
+func isAnyComposerBusy(_ appElem: AXUIElement) -> Bool {
+    for win in getDuetWindows(appElem) {
+        guard let composer = findComposer(in: win) else { continue }
+        let title = axString(win, kAXTitleAttribute) ?? ""
+        let state = isComposerEmpty(composer, channel: title)
+        if !state.empty {
+            return true
+        }
+    }
+    return false
+}
+
+func trySwitchChannelInSidebar(_ appElem: AXUIElement, channel: String) -> Bool {
     let want = channel.lowercased()
     for win in getDuetWindows(appElem) {
         let target = findFirst(in: win, maxDepth: 12) { elem in
@@ -183,16 +192,7 @@ func tryOpenChannelFromSidebar(_ appElem: AXUIElement, channel: String) -> Bool 
             return false
         }
         guard let item = target else { continue }
-        let actions = axActions(item)
-        // Prefer opening #siki in its own dedicated window so we never disrupt another channel
-        for openNew in ["새 창에서 열기", "Open in New Window"] {
-            if actions.contains(openNew) {
-                if AXUIElementPerformAction(item, openNew as CFString) == .success {
-                    return true
-                }
-            }
-        }
-        // Fallback: select channel in existing window
+        // Switch silently inside the existing Duet window (avoids spawning extra floating windows)
         if AXUIElementPerformAction(item, kAXPressAction as CFString) == .success {
             return true
         }
@@ -287,7 +287,12 @@ func locateChannelWindow() -> AXUIElement? {
 
 var targetWindow = locateChannelWindow()
 if targetWindow == nil && allowSwitch {
-    if tryOpenChannelFromSidebar(appElem, channel: channel) {
+    // Never switch channels while the user is actively typing a draft in another channel
+    let switchDeadline = Date().addingTimeInterval(Double(waitBusyMs) / 1000.0)
+    while isAnyComposerBusy(appElem) && Date() < switchDeadline {
+        usleep(250_000)
+    }
+    if !isAnyComposerBusy(appElem), trySwitchChannelInSidebar(appElem, channel: channel) {
         for _ in 0..<25 {
             usleep(100_000) // 100ms
             if let found = locateChannelWindow() {
