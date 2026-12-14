@@ -158,10 +158,7 @@ class AudioPipelineProcessor:
                 language=self.settings.stt_language,
                 custom_vocab=active_vocab or None,
             )
-            enriched_segments: list[TranscriptSegment] = []
-            has_self_speech = False
-            distinct_speakers: set[str] = set()
-
+            cleaned_raw = []
             for seg in stt_result.segments:
                 clean_seg_text = sanitize_korean_text(seg.text)
                 if is_hallucination_or_noise(
@@ -170,21 +167,62 @@ class AudioPipelineProcessor:
                     compression_ratio=seg.compression_ratio,
                 ):
                     continue
+                cleaned_raw.append((seg, clean_seg_text))
 
-                distinct_speakers.add(seg.speaker_id)
+            distinct_raw_speakers = {seg.speaker_id for seg, _ in cleaned_raw}
+            cluster_matches: dict[str, tuple[bool, object]] = {}
+            if profiles and len(distinct_raw_speakers) >= 2:
+                speaker_spans: dict[str, list[tuple[int, int]]] = {}
+                for seg, _ in cleaned_raw:
+                    speaker_spans.setdefault(seg.speaker_id, []).append((seg.start_ms, seg.end_ms))
+                try:
+                    cluster_matches = self.speaker_verifier.verify_speaker_clusters(
+                        audio_path,
+                        speaker_spans,
+                        profiles,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Cluster speaker verification failed for %s; falling back per segment",
+                        chunk_id,
+                        exc_info=True,
+                    )
+
+            enriched_segments: list[TranscriptSegment] = []
+            has_self_speech = False
+            distinct_speakers: set[str] = set()
+
+            for seg, clean_seg_text in cleaned_raw:
                 is_self = False
+                has_other_speaker = False
                 self_conf = 0.0
                 best_dist: float | None = None
                 runner_up_dist: float | None = None
 
-                if profiles:
+                if profiles and seg.speaker_id in cluster_matches:
+                    is_self, decision = cluster_matches[seg.speaker_id]  # type: ignore[misc]
+                    self_conf = decision.confidence  # type: ignore[attr-defined]
+                    best_dist = (
+                        decision.best_distance  # type: ignore[attr-defined]
+                        if decision.best_distance != float("inf")  # type: ignore[attr-defined]
+                        else None
+                    )
+                    runner_up_dist = (
+                        decision.runner_up_distance  # type: ignore[attr-defined]
+                        if decision.runner_up_distance != float("inf")  # type: ignore[attr-defined]
+                        else None
+                    )
+                elif profiles:
                     try:
-                        emb, _ = self.speaker_verifier.extract_from_audio(
+                        ver = self.speaker_verifier.verify_segment_audio(
                             audio_path,
+                            profiles,
                             start_ms=seg.start_ms,
                             end_ms=seg.end_ms,
                         )
-                        is_self, decision = self.speaker_verifier.match_embedding(emb, profiles)
+                        is_self = ver.is_self
+                        has_other_speaker = ver.has_other_speaker
+                        decision = ver.decision
                         self_conf = decision.confidence
                         best_dist = decision.best_distance if decision.best_distance != float("inf") else None
                         runner_up_dist = (
@@ -202,6 +240,11 @@ class AudioPipelineProcessor:
 
                 if is_self:
                     has_self_speech = True
+                    distinct_speakers.add("self")
+                else:
+                    distinct_speakers.add(seg.speaker_id)
+                if has_other_speaker:
+                    distinct_speakers.add("other_speaker")
 
                 enriched_segments.append(
                     TranscriptSegment(

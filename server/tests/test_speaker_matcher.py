@@ -110,3 +110,128 @@ def test_speaker_pre_gate_skips_non_self_and_passes_self() -> None:
     assert verifier.has_potential_self_speech(self_wav, [profile], slack=0.1) is True
     other_wav = make_wav_bytes(duration_seconds=2.0, base_freq=520.0)
     assert verifier.has_potential_self_speech(other_wav, [profile], slack=0.05) is False
+
+
+def test_windowed_verification_detects_mixed_speakers_in_long_clip() -> None:
+    import io
+    import wave
+
+    import numpy as np
+
+    verifier = SpeakerVerifier(min_seconds=0.5, threshold=0.35, margin=0.06)
+    self_wav = make_wav_bytes(duration_seconds=2.0, base_freq=170.0)
+    self_emb, _ = verifier.extract_from_audio(self_wav)
+    profile = VoiceProfile(
+        profile_id="self",
+        label="나",
+        is_self=True,
+        sample_duration_seconds=2.0,
+        embedding=self_emb.tolist(),
+    )
+
+    # Concatenate 3.5s of self voice (170Hz) + 3.5s of distinct other voice (520Hz) -> 7.0s single clip
+    sr = 16000
+    t = np.linspace(0.0, 3.5, int(sr * 3.5), endpoint=False)
+    part_self = 0.25 * np.sin(2.0 * np.pi * 170.0 * t) + 0.12 * np.sin(2.0 * np.pi * 340.0 * t)
+    part_other = 0.25 * np.sin(2.0 * np.pi * 520.0 * t) + 0.12 * np.sin(2.0 * np.pi * 1040.0 * t)
+    mixed = np.concatenate([part_self, part_other])
+    pcm = (np.clip(mixed, -1.0, 1.0) * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    res = verifier.verify_segment_audio(buf.getvalue(), [profile])
+    assert res.is_self is True
+    assert res.has_other_speaker is True
+    assert 0.25 <= res.self_window_ratio < 1.0
+
+
+def test_gemini_diarized_turn_parser_and_speaker_cluster_matching() -> None:
+    import io
+    import json
+    import wave
+
+    import numpy as np
+
+    from siki.stt.cloud_plugins import GeminiTranscriber
+
+    raw_json = json.dumps(
+        [
+            {"speaker": "speaker_1", "start_ms": 0, "end_ms": 1200, "text": "안 되는 거 아닐까?"},
+            {"speaker": "speaker_1", "start_ms": 1600, "end_ms": 2800, "text": "너무 끈적하더라."},
+            {"speaker": "speaker_2", "start_ms": 3000, "end_ms": 4800, "text": "그거 말고 다른 걸로 하자."},
+            {"speaker": "speaker_1", "start_ms": 4900, "end_ms": 5200, "text": "응."},
+        ],
+        ensure_ascii=False,
+    )
+    turns = GeminiTranscriber._parse_diarized_turns(raw_json, duration_ms=5500)
+    # Adjacent speaker_1 turns within 1.5s merge cleanly; speaker switch stays separate
+    assert len(turns) == 3
+    assert turns[0].speaker_id == "speaker_1"
+    assert "안 되는 거 아닐까?" in turns[0].text and "너무 끈적하더라." in turns[0].text
+    assert turns[1].speaker_id == "speaker_2"
+    assert turns[2].speaker_id == "speaker_1" and turns[2].text == "응."
+
+    # Build 5.5s audio: 0..2.9s self (170Hz), 2.9..4.9s other (520Hz), 4.9..5.5s self (170Hz)
+    sr = 16000
+    t1 = np.linspace(0.0, 2.9, int(sr * 2.9), endpoint=False)
+    t2 = np.linspace(0.0, 2.0, int(sr * 2.0), endpoint=False)
+    t3 = np.linspace(0.0, 0.6, int(sr * 0.6), endpoint=False)
+    wave_all = np.concatenate(
+        [
+            0.25 * np.sin(2.0 * np.pi * 170.0 * t1) + 0.12 * np.sin(2.0 * np.pi * 340.0 * t1),
+            0.25 * np.sin(2.0 * np.pi * 520.0 * t2) + 0.12 * np.sin(2.0 * np.pi * 1040.0 * t2),
+            0.25 * np.sin(2.0 * np.pi * 170.0 * t3) + 0.12 * np.sin(2.0 * np.pi * 340.0 * t3),
+        ]
+    )
+    pcm = (np.clip(wave_all, -1.0, 1.0) * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    verifier = SpeakerVerifier(min_seconds=0.5, threshold=0.35, margin=0.06)
+    self_emb, _ = verifier.extract_from_audio(make_wav_bytes(duration_seconds=2.0, base_freq=170.0))
+    profile = VoiceProfile(
+        profile_id="self",
+        label="나",
+        is_self=True,
+        sample_duration_seconds=2.0,
+        embedding=self_emb.tolist(),
+    )
+
+    spans = {"speaker_1": [(0, 2800), (4900, 5200)], "speaker_2": [(3000, 4800)]}
+    clusters = verifier.verify_speaker_clusters(buf.getvalue(), spans, [profile])
+    assert clusters["speaker_1"][0] is True
+    assert clusters["speaker_2"][0] is False
+
+
+def test_poisoned_negative_profile_close_to_self_does_not_block_self_voice() -> None:
+    verifier = SpeakerVerifier(min_seconds=0.5, threshold=0.45, margin=0.08)
+    self_emb, _ = verifier.extract_from_audio(make_wav_bytes(duration_seconds=1.5, base_freq=170.0))
+    poisoned_neg_emb, _ = verifier.extract_from_audio(make_wav_bytes(duration_seconds=1.5, base_freq=172.0))
+    profiles = [
+        VoiceProfile(
+            profile_id="self_android_phone",
+            label="나",
+            is_self=True,
+            sample_duration_seconds=30.0,
+            embedding=self_emb.tolist(),
+        ),
+        VoiceProfile(
+            profile_id="other_mixed_clip",
+            label="주변 사람 (피드백)",
+            is_self=False,
+            sample_duration_seconds=16.0,
+            embedding=poisoned_neg_emb.tolist(),
+        ),
+    ]
+    query, _ = verifier.extract_from_audio(make_wav_bytes(duration_seconds=1.5, base_freq=171.0))
+    is_self, dec = verifier.match_embedding(query, profiles)
+    assert is_self is True
+    assert dec.accepted is True

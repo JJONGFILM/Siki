@@ -133,3 +133,68 @@ async def test_week1_calibration_learns_memory_blends_voiceprint_and_injects_on_
         assert len(app.state.db.list_corrections()) == 1
 
     app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_negative_speaker_feedback_learns_non_self_profile_and_text_only_does_not_mutate_voiceprint(
+    settings: SikiSettings,
+) -> None:
+    stt = VocabCapturingTranscriber()
+    app = create_app(settings, transcriber=stt, mount_mcp=False)
+    headers = {"X-API-Key": settings.api_key}
+    self_wav = make_wav_bytes(duration_seconds=2.0, base_freq=180.0)
+    other_wav = make_wav_bytes(duration_seconds=2.0, base_freq=420.0)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        en = await client.post(
+            "/v1/voice-profile/enroll",
+            headers=headers,
+            data={"label": "self", "is_self": "true"},
+            files={"audio": ("self.wav", self_wav, "audio/wav")},
+        )
+        assert en.status_code == 200
+        before_sec = en.json()["sample_duration_seconds"]
+
+        up = await client.post(
+            "/v1/chunks/upload",
+            headers=headers,
+            data={"session_id": "sess_neg", "duration_seconds": "2.0"},
+            files={"audio": ("other.wav", other_wav, "audio/wav")},
+        )
+        chunk_id = up.json()["chunk_id"]
+        tr = await app.state.processor.process_chunk(chunk_id, bypass_pre_gate=True)
+        assert tr is not None
+
+        # 1. Text-only correction (is_self_confirmed=None) must NOT touch voiceprint
+        text_only = await client.post(
+            f"/v1/transcripts/{tr.transcript_id}/calibrate",
+            headers=headers,
+            json={"corrected_text": "중급반 무조건 오픈해야 되고 중급반 모집이라"},
+        )
+        assert text_only.status_code == 200
+        assert text_only.json()["voiceprint_updated"] is False
+        assert text_only.json()["negative_profile_saved"] is False
+        assert app.state.db.get_self_voice_profile().sample_duration_seconds == before_sec
+
+        # 2. Marking "not my voice" (is_self_confirmed=False) flips has_self_speech & saves non-self profile
+        neg = await client.post(
+            f"/v1/transcripts/{tr.transcript_id}/calibrate",
+            headers=headers,
+            json={"is_self_confirmed": False},
+        )
+        assert neg.status_code == 200
+        neg_body = neg.json()
+        assert neg_body["voiceprint_updated"] is False
+        assert neg_body["negative_profile_saved"] is True
+        assert neg_body["transcript"]["has_self_speech"] is False
+        assert neg_body["transcript"]["kind"] in ("background", "conversation")
+
+        # Verify the saved non-self profile now exists and rejects other_wav
+        profiles = app.state.db.list_voice_profiles()
+        assert any(p.profile_id == f"other_{chunk_id}" and not p.is_self for p in profiles)
+        other_emb, _ = app.state.speaker_verifier.extract_from_audio(other_wav)
+        is_self_after, _ = app.state.speaker_verifier.match_embedding(other_emb, profiles)
+        assert is_self_after is False
+
+    app.state.db.close()

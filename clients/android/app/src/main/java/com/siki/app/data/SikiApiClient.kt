@@ -23,6 +23,14 @@ data class PendingHandoffItem(
     val resultSummary: String = "",
 )
 
+data class TranscriptSegmentItem(
+    val speakerId: String,
+    val isSelf: Boolean,
+    val text: String,
+    val startMs: Int = 0,
+    val endMs: Int = 0,
+)
+
 data class TranscriptCardItem(
     val transcriptId: String,
     val chunkId: String,
@@ -33,6 +41,7 @@ data class TranscriptCardItem(
     val scheduleTitles: List<String>,
     val taskTitles: List<String>,
     val createdAt: String,
+    val segments: List<TranscriptSegmentItem> = emptyList(),
 )
 
 data class SpeechMemorySnapshot(
@@ -197,6 +206,24 @@ class SikiApiClient(
                         }
                     }.filter { it.isNotBlank() }
 
+                    val segments = buildList {
+                        val segArr = tr.optJSONArray("segments") ?: JSONArray()
+                        for (j in 0 until segArr.length()) {
+                            val s = segArr.optJSONObject(j) ?: continue
+                            val txt = s.optString("text", "").trim()
+                            if (txt.isBlank()) continue
+                            add(
+                                TranscriptSegmentItem(
+                                    speakerId = s.optString("speaker_id", "speaker_0"),
+                                    isSelf = s.optBoolean("is_self", false),
+                                    text = txt,
+                                    startMs = s.optInt("start_ms", 0),
+                                    endMs = s.optInt("end_ms", 0),
+                                ),
+                            )
+                        }
+                    }
+
                     add(
                         TranscriptCardItem(
                             transcriptId = tr.getString("transcript_id"),
@@ -208,6 +235,7 @@ class SikiApiClient(
                             scheduleTitles = schedules,
                             taskTitles = tasks,
                             createdAt = tr.optString("created_at", ""),
+                            segments = segments,
                         ),
                     )
                 }

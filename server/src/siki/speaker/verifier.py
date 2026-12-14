@@ -7,6 +7,7 @@ import logging
 import urllib.request
 import wave
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +26,16 @@ CAMPPLUS_MODEL_URL = (
 
 class AudioTooShortError(ValueError):
     """Raised when an audio clip is shorter than MIN_EMBEDDING_AUDIO_DURATION."""
+
+
+@dataclass(frozen=True)
+class SegmentVerificationResult:
+    """Windowed speaker verification outcome for a single transcript segment."""
+
+    is_self: bool
+    has_other_speaker: bool
+    decision: SpeakerMatchDecision
+    self_window_ratio: float
 
 
 class EmbeddingExtractor(ABC):
@@ -263,16 +274,23 @@ class SpeakerVerifier:
 
         # Collapse multi-device self profiles (e.g., self_mac + self_android_phone) to nearest self distance
         # so the user's own device profiles never compete against each other on the runner-up margin gate.
+        # Also ignore any non-self feedback profile inside the self-voice zone (< threshold + 0.03)
+        # so mixed/borderline negative feedback can never block the user's own voice.
+        self_vecs = [np.asarray(p.embedding, dtype=np.float32) for p in compatible if p.is_self]
+        poison_guard = self.threshold + 0.03
         distances: dict[str, float] = {}
         best_self_dist = float("inf")
         best_self_id: str | None = None
         for p in compatible:
-            d = cosine_distance(query_embedding, np.asarray(p.embedding, dtype=np.float32))
+            p_vec = np.asarray(p.embedding, dtype=np.float32)
+            d = cosine_distance(query_embedding, p_vec)
             if p.is_self:
                 if d < best_self_dist:
                     best_self_dist = d
                     best_self_id = p.profile_id
             else:
+                if self_vecs and min(cosine_distance(p_vec, sv) for sv in self_vecs) < poison_guard:
+                    continue
                 distances[p.profile_id] = d
 
         if best_self_id is not None:
@@ -286,6 +304,166 @@ class SpeakerVerifier:
         matched_profile = next((p for p in compatible if p.profile_id == decision.profile_id), None)
         is_self = bool(matched_profile and matched_profile.is_self)
         return is_self, decision
+
+    def verify_segment_audio(
+        self,
+        source: Path | bytes,
+        profiles: list[VoiceProfile],
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        window_seconds: float = 3.0,
+        hop_seconds: float = 1.5,
+    ) -> SegmentVerificationResult:
+        """Verify speaker identity on a segment, using sliding windows for long single-block clips."""
+        samples, sample_rate, total_duration = load_audio_mono_16k(source)
+        if start_ms is not None or end_ms is not None:
+            start_idx = max(0, int(((start_ms or 0) / 1000.0) * sample_rate))
+            end_idx = (
+                min(samples.size, int((end_ms / 1000.0) * sample_rate))
+                if end_ms is not None
+                else samples.size
+            )
+            samples = samples[start_idx:end_idx]
+            duration = samples.size / float(sample_rate)
+        else:
+            duration = total_duration
+
+        if duration < self.min_seconds:
+            raise AudioTooShortError(
+                f"Audio duration {duration:.3f}s is below minimum {self.min_seconds:.2f}s"
+            )
+
+        if duration <= window_seconds + hop_seconds:
+            emb = self.extractor.extract(samples, sample_rate)
+            is_self, decision = self.match_embedding(emb, profiles)
+            return SegmentVerificationResult(
+                is_self=is_self,
+                has_other_speaker=not is_self,
+                decision=decision,
+                self_window_ratio=1.0 if is_self else 0.0,
+            )
+
+        win_samples = int(window_seconds * sample_rate)
+        hop_samples = int(hop_seconds * sample_rate)
+        min_win = int(self.min_seconds * sample_rate)
+
+        windows: list[np.ndarray] = []
+        pos = 0
+        while pos < samples.size:
+            end = min(samples.size, pos + win_samples)
+            if end - pos >= min_win:
+                chunk = samples[pos:end]
+                if float(np.sqrt(np.mean(chunk * chunk))) >= 0.004:
+                    windows.append(chunk)
+            if end >= samples.size:
+                break
+            pos += hop_samples
+
+        if not windows:
+            emb = self.extractor.extract(samples, sample_rate)
+            is_self, decision = self.match_embedding(emb, profiles)
+            return SegmentVerificationResult(
+                is_self=is_self,
+                has_other_speaker=not is_self,
+                decision=decision,
+                self_window_ratio=1.0 if is_self else 0.0,
+            )
+
+        self_count = 0
+        other_count = 0
+        best_self_decision: SpeakerMatchDecision | None = None
+        best_overall_decision: SpeakerMatchDecision | None = None
+
+        for chunk in windows:
+            emb = self.extractor.extract(chunk, sample_rate)
+            win_is_self, decision = self.match_embedding(emb, profiles)
+            if (
+                best_overall_decision is None
+                or decision.best_distance < best_overall_decision.best_distance
+            ):
+                best_overall_decision = decision
+            if win_is_self:
+                self_count += 1
+                if (
+                    best_self_decision is None
+                    or decision.best_distance < best_self_decision.best_distance
+                ):
+                    best_self_decision = decision
+            elif decision.profile_id is not None or decision.best_distance >= self.threshold + 0.04:
+                other_count += 1
+
+        ratio = self_count / float(len(windows))
+        strong_self_hit = (
+            best_self_decision is not None
+            and best_self_decision.best_distance <= max(0.05, self.threshold - 0.04)
+        )
+        is_self = self_count > 0 and (ratio >= 0.25 or strong_self_hit)
+        final_decision = (
+            best_self_decision
+            if (is_self and best_self_decision is not None)
+            else (
+                best_overall_decision
+                or SpeakerMatchDecision(
+                    profile_id=None,
+                    best_id=None,
+                    best_distance=float("inf"),
+                    runner_up_distance=float("inf"),
+                )
+            )
+        )
+        return SegmentVerificationResult(
+            is_self=is_self,
+            has_other_speaker=(other_count > 0) or (not is_self),
+            decision=final_decision,
+            self_window_ratio=round(ratio, 3),
+        )
+
+    def verify_speaker_clusters(
+        self,
+        source: Path | bytes,
+        speaker_spans: dict[str, list[tuple[int, int]]],
+        profiles: list[VoiceProfile],
+    ) -> dict[str, tuple[bool, SpeakerMatchDecision]]:
+        """Pool audio per diarized speaker label and match each speaker cluster cleanly.
+
+        Pooling ensures short backchannels (e.g., 0.3s '응') inherit the voiceprint of the
+        speaker's full turns in the clip, and enforces at most one `self` speaker cluster.
+        """
+        samples, sample_rate, _ = load_audio_mono_16k(source)
+        raw_results: dict[str, tuple[bool, SpeakerMatchDecision]] = {}
+
+        for spk_id, spans in speaker_spans.items():
+            slices: list[np.ndarray] = []
+            for start_ms, end_ms in spans:
+                s_idx = max(0, int((start_ms / 1000.0) * sample_rate))
+                e_idx = min(samples.size, int((end_ms / 1000.0) * sample_rate))
+                if e_idx > s_idx:
+                    slices.append(samples[s_idx:e_idx])
+            if not slices:
+                continue
+            pooled = np.concatenate(slices)
+            if pooled.size / float(sample_rate) < self.min_seconds:
+                continue
+            emb = self.extractor.extract(pooled, sample_rate)
+            is_self, decision = self.match_embedding(emb, profiles)
+            raw_results[spk_id] = (is_self, decision)
+
+        # In a multi-speaker dialogue, only the single closest accepted cluster is `self`
+        self_candidates = [
+            (dec.best_distance, spk_id)
+            for spk_id, (is_self, dec) in raw_results.items()
+            if is_self
+        ]
+        if len(self_candidates) > 1:
+            self_candidates.sort(key=lambda item: item[0])
+            winner_spk = self_candidates[0][1]
+            for _, spk_id in self_candidates[1:]:
+                _, dec = raw_results[spk_id]
+                raw_results[spk_id] = (False, dec)
+            _ = winner_spk
+
+        return raw_results
 
     def has_potential_self_speech(
         self,

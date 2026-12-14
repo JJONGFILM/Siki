@@ -42,6 +42,7 @@ build/
 
 # Android / Gradle
 clients/android/.gradle/
+clients/android/.kotlin/
 clients/android/build/
 clients/android/app/build/
 clients/android/local.properties

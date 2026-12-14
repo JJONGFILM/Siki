@@ -301,9 +301,31 @@ class AnalysisEngine:
         )
         return AnalysisOutput(context=context, handoffs=handoffs)
 
+    @staticmethod
+    def _format_transcript_for_llm(transcript: Transcript) -> str:
+        distinct = {s.speaker_id for s in transcript.segments if s.text.strip()}
+        if len(distinct) < 2:
+            return transcript.full_text
+        other_labels: dict[str, str] = {}
+        lines: list[str] = []
+        for seg in transcript.segments:
+            txt = seg.text.strip()
+            if not txt:
+                continue
+            if seg.is_self or seg.speaker_id == "self":
+                label = "나"
+            else:
+                if seg.speaker_id not in other_labels:
+                    idx = len(other_labels) + 1
+                    other_labels[seg.speaker_id] = "상대방" if idx == 1 else f"상대방 {idx}"
+                label = other_labels[seg.speaker_id]
+            lines.append(f"{label}: {txt}")
+        return "\n".join(lines) if lines else transcript.full_text
+
     async def _analyze_via_cli_plugin(self, transcript: Transcript) -> AnalysisOutput:
         """Analyze Korean transcript using the user's logged-in official CLI (e.g., `claude -p`)."""
-        prompt = f"{self._build_system_prompt()}\n\n전사문:\n{transcript.full_text}"
+        formatted = self._format_transcript_for_llm(transcript)
+        prompt = f"{self._build_system_prompt()}\n\n전사문:\n{formatted}"
         argv = [
             self.settings.cli_command,
             "-p",

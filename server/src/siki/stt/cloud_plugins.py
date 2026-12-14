@@ -156,19 +156,180 @@ class ClovaSpeechTranscriber(Transcriber):
 
 
 class GeminiTranscriber(Transcriber):
-    """Google Gemini Transcribe 1 (`gemini-transcribe-1`) Korean STT plugin."""
+    """Google Gemini Korean STT plugin with native speaker-turn diarization & 429 fallback."""
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+    DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
 
-    def __init__(self, api_key: str, model: str = "gemini-transcribe-1") -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-3.5-flash-lite",
+        fallback_model: str = DEFAULT_FALLBACK_MODEL,
+    ) -> None:
         if not api_key:
             raise ValueError("Gemini STT requires SIKI_GEMINI_API_KEY")
         self.api_key = api_key
         self.model = model
+        self.fallback_model = fallback_model
 
     @property
     def name(self) -> str:
         return f"google:{self.model}"
+
+    @staticmethod
+    def _supports_diarized_json(model_name: str) -> bool:
+        return "transcribe" not in model_name.lower()
+
+    @staticmethod
+    def _parse_diarized_turns(raw_text: str, duration_ms: int) -> list[RawSegment]:
+        text = raw_text.strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 2:
+                text = "\n".join(
+                    lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+                ).strip()
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(parsed, dict) and isinstance(parsed.get("segments"), list):
+            parsed = parsed["segments"]
+        if not isinstance(parsed, list):
+            return []
+
+        raw_items: list[tuple[str, int | None, int | None, str]] = []
+        for idx, item in enumerate(parsed):
+            if not isinstance(item, dict):
+                continue
+            seg_text = sanitize_korean_text(str(item.get("text", "")).strip())
+            if not seg_text:
+                continue
+            spk = str(
+                item.get("speaker") or item.get("speaker_id") or f"speaker_{idx % 2 + 1}"
+            ).strip()
+            s_val = item.get("start_ms")
+            e_val = item.get("end_ms")
+            start_ms = int(s_val) if isinstance(s_val, (int, float)) else None
+            end_ms = int(e_val) if isinstance(e_val, (int, float)) else None
+            raw_items.append((spk, start_ms, end_ms, seg_text))
+
+        if not raw_items:
+            return []
+
+        total_chars = max(1, sum(len(t[3]) for t in raw_items))
+        cursor_ms = 0
+        built: list[RawSegment] = []
+        for spk, s_ms, e_ms, seg_text in raw_items:
+            est_dur = max(250, int(duration_ms * (len(seg_text) / total_chars)))
+            start = max(0, min(duration_ms, s_ms if s_ms is not None else cursor_ms))
+            end = max(start + 150, min(duration_ms, e_ms if e_ms is not None else start + est_dur))
+            cursor_ms = end
+            built.append(
+                RawSegment(
+                    start_ms=start,
+                    end_ms=end,
+                    text=seg_text,
+                    speaker_id=spk,
+                    confidence=0.95,
+                )
+            )
+
+        # Merge consecutive turns spoken by the exact same speaker across brief pauses
+        merged: list[RawSegment] = []
+        for seg in built:
+            if (
+                merged
+                and merged[-1].speaker_id == seg.speaker_id
+                and seg.start_ms - merged[-1].end_ms <= 1500
+            ):
+                prev = merged[-1]
+                merged[-1] = RawSegment(
+                    start_ms=prev.start_ms,
+                    end_ms=max(prev.end_ms, seg.end_ms),
+                    text=f"{prev.text} {seg.text}".strip(),
+                    speaker_id=prev.speaker_id,
+                    confidence=prev.confidence,
+                )
+            else:
+                merged.append(seg)
+        return merged
+
+    async def _call_model(
+        self,
+        client: httpx.AsyncClient,
+        model_name: str,
+        *,
+        mime_type: str,
+        audio_b64: str,
+        language: str,
+        custom_vocab: list[str] | None,
+    ) -> tuple[str, bool]:
+        diarize = self._supports_diarized_json(model_name)
+        parts: list[dict[str, object]] = [
+            {
+                "inlineData": {
+                    "mimeType": mime_type,
+                    "data": audio_b64,
+                }
+            }
+        ]
+        if diarize:
+            vocab_clause = (
+                f" 참고 고유명사/용어: {', '.join(custom_vocab[:100])}."
+                if custom_vocab
+                else ""
+            )
+            parts.append(
+                {
+                    "text": (
+                        f"이 한국어({language}) 오디오를 화자별로 분리해 JSON 배열로만 출력하세요. "
+                        '형식: [{"speaker": "speaker_1", "start_ms": 0, "end_ms": 2500, "text": "..."}]. '
+                        "규칙: 같은 화자는 일관된 speaker ID(speaker_1, speaker_2...)를 쓰고, "
+                        "짧은 대답('응', '어', '맞아' 등)이라도 화자가 바뀌면 반드시 별도 항목으로 나누며, "
+                        "각 발화의 시작/종료 시각(ms)을 기입하고 원문을 빠짐없이 정확히 전사하세요. "
+                        f"사람 말소리가 전혀 없으면 빈 배열 []만 출력하세요.{vocab_clause}"
+                    )
+                }
+            )
+        elif custom_vocab:
+            vocab_hint = ", ".join(custom_vocab[:100])
+            parts.append(
+                {
+                    "text": (
+                        f"한국어({language}) 대화를 원문 그대로 정확히 전사하세요. "
+                        f"참고 고유명사/용어: {vocab_hint}"
+                    )
+                }
+            )
+
+        payload: dict[str, object] = {"contents": [{"parts": parts}]}
+        if diarize:
+            payload["generationConfig"] = {
+                "responseMimeType": "application/json",
+                "temperature": 0.0,
+            }
+
+        endpoint = f"{self.BASE_URL}/{model_name}:generateContent"
+        resp = await client.post(
+            endpoint,
+            headers={
+                "x-goog-api-key": self.api_key,
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        candidates = data.get("candidates") or []
+        text_parts = []
+        if candidates:
+            for part in candidates[0].get("content", {}).get("parts", []) or []:
+                if isinstance(part, dict) and part.get("text"):
+                    text_parts.append(str(part["text"]).strip())
+        return " ".join(text_parts).strip(), diarize
 
     async def transcribe(
         self,
@@ -194,60 +355,66 @@ class GeminiTranscriber(Transcriber):
         except Exception:
             pass
 
-        parts: list[dict[str, object]] = [
-            {
-                "inlineData": {
-                    "mimeType": mime_type,
-                    "data": base64.b64encode(raw_bytes).decode("ascii"),
-                }
-            }
-        ]
-        if custom_vocab:
-            vocab_hint = ", ".join(custom_vocab[:100])
-            parts.append(
-                {
-                    "text": (
-                        f"한국어({language}) 대화를 원문 그대로 정확히 전사하세요. "
-                        f"참고 고유명사/용어: {vocab_hint}"
-                    )
-                }
-            )
-
-        endpoint = f"{self.BASE_URL}/{self.model}:generateContent"
+        audio_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        used_model = self.model
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                endpoint,
-                headers={
-                    "x-goog-api-key": self.api_key,
-                    "Content-Type": "application/json",
-                },
-                json={"contents": [{"parts": parts}]},
-            )
-            resp.raise_for_status()
-            data = resp.json()
-
-        candidates = data.get("candidates") or []
-        text_parts = []
-        if candidates:
-            for part in candidates[0].get("content", {}).get("parts", []) or []:
-                if isinstance(part, dict) and part.get("text"):
-                    text_parts.append(str(part["text"]).strip())
-        full_text = sanitize_korean_text(" ".join(text_parts).strip())
-        segments = (
-            [
-                RawSegment(
-                    start_ms=0,
-                    end_ms=duration_ms,
-                    text=full_text,
-                    speaker_id="speaker_0",
-                    confidence=0.95,
+            try:
+                raw_out, was_diarized = await self._call_model(
+                    client,
+                    self.model,
+                    mime_type=mime_type,
+                    audio_b64=audio_b64,
+                    language=language,
+                    custom_vocab=custom_vocab,
                 )
-            ]
-            if full_text
-            else []
-        )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (500, 502, 503, 504):
+                    await asyncio.sleep(1.0)
+                    raw_out, was_diarized = await self._call_model(
+                        client,
+                        self.model,
+                        mime_type=mime_type,
+                        audio_b64=audio_b64,
+                        language=language,
+                        custom_vocab=custom_vocab,
+                    )
+                elif (
+                    exc.response.status_code in (404, 429)
+                    and self.fallback_model
+                    and self.fallback_model != self.model
+                ):
+                    used_model = self.fallback_model
+                    raw_out, was_diarized = await self._call_model(
+                        client,
+                        self.fallback_model,
+                        mime_type=mime_type,
+                        audio_b64=audio_b64,
+                        language=language,
+                        custom_vocab=custom_vocab,
+                    )
+                else:
+                    raise
+
+        segments: list[RawSegment] = []
+        if was_diarized:
+            segments = self._parse_diarized_turns(raw_out, duration_ms)
+
+        if not segments and raw_out and raw_out.strip() != "[]":
+            cleaned = sanitize_korean_text(raw_out)
+            if cleaned:
+                segments = [
+                    RawSegment(
+                        start_ms=0,
+                        end_ms=duration_ms,
+                        text=cleaned,
+                        speaker_id="speaker_0",
+                        confidence=0.95,
+                    )
+                ]
+
+        full_text = " ".join(s.text for s in segments).strip()
         return STTResult(
-            engine=self.name,
+            engine=f"google:{used_model}",
             language="ko-KR" if language.startswith("ko") else language,
             full_text=full_text,
             segments=segments,

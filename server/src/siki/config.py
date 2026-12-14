@@ -39,7 +39,7 @@ class SikiSettings(BaseSettings):
 
     # Optional cloud Korean STT credentials
     gemini_api_key: str = ""
-    gemini_stt_model: str = "gemini-transcribe-1"
+    gemini_stt_model: str = "gemini-3.5-flash-lite"
     returnzero_client_id: str = ""
     returnzero_client_secret: str = ""
     clova_speech_invoke_url: str = ""

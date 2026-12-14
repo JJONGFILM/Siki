@@ -513,6 +513,7 @@ async def calibrate_transcript(
     )
 
     voiceprint_updated = False
+    negative_profile_saved = False
     if body.is_self_confirmed is True:
         chunk = db.get_chunk(tr.chunk_id)
         if chunk and chunk.audio_path and Path(chunk.audio_path).exists():
@@ -565,12 +566,51 @@ async def calibrate_transcript(
                 voiceprint_updated = True
             except AudioTooShortError:
                 pass
+    elif body.is_self_confirmed is False:
+        chunk = db.get_chunk(tr.chunk_id)
+        distinct_speakers = {s.speaker_id for s in tr.segments if s.text.strip()}
+        if (
+            len(distinct_speakers) <= 1
+            and chunk
+            and chunk.audio_path
+            and Path(chunk.audio_path).exists()
+        ):
+            try:
+                from siki.speaker.matcher import cosine_distance
+
+                emb, dur = request.app.state.speaker_verifier.extract_from_audio(Path(chunk.audio_path))
+                self_profiles = [
+                    p for p in db.list_voice_profiles() if p.is_self and len(p.embedding) == len(emb)
+                ]
+                poison_guard = request.app.state.speaker_verifier.threshold + 0.03
+                too_close_to_self = bool(
+                    self_profiles
+                    and min(cosine_distance(emb, p.embedding) for p in self_profiles) < poison_guard
+                )
+                if not too_close_to_self:
+                    now = utc_now()
+                    db.upsert_voice_profile(
+                        VoiceProfile(
+                            profile_id=f"other_{tr.chunk_id}",
+                            label="주변 사람 (피드백)",
+                            is_self=False,
+                            sample_duration_seconds=round(dur, 3),
+                            embedding=emb.tolist(),
+                            created_at=now,
+                            updated_at=now,
+                        )
+                    )
+                    db.prune_negative_voice_profiles(max_count=12)
+                    negative_profile_saved = True
+            except AudioTooShortError:
+                pass
 
     return {
         "correction_id": correction.correction_id,
         "learned_pairs": correction.diff_pairs,
         "learned_terms": learned_terms,
         "voiceprint_updated": voiceprint_updated,
+        "negative_profile_saved": negative_profile_saved,
         "transcript": updated_tr.model_dump(mode="json") if updated_tr else None,
     }
 

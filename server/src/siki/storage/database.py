@@ -597,6 +597,23 @@ class SikiDatabase:
             ).fetchone()
             return self._row_to_voice_profile(row) if row else None
 
+    def prune_negative_voice_profiles(self, max_count: int = 12) -> int:
+        """Keep at most `max_count` most recent non-self feedback profiles."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT profile_id FROM voice_profiles WHERE is_self = 0 ORDER BY updated_at DESC"
+            ).fetchall()
+            if len(rows) <= max_count:
+                return 0
+            stale_ids = [r["profile_id"] for r in rows[max_count:]]
+            placeholders = ",".join("?" for _ in stale_ids)
+            self._conn.execute(
+                f"DELETE FROM voice_profiles WHERE profile_id IN ({placeholders})",
+                stale_ids,
+            )
+            self._conn.commit()
+            return len(stale_ids)
+
     # ------------------------------------------------------------------
     # Adaptive Speech Memory & Week-1 Calibration Corrections
     # ------------------------------------------------------------------
@@ -752,9 +769,14 @@ class SikiDatabase:
                 return None
             new_text = full_text if full_text is not None else existing.full_text
             new_self = has_self_speech if has_self_speech is not None else existing.has_self_speech
+            new_kind = existing.kind
+            if has_self_speech is False and existing.kind == ConversationKind.MONOLOGUE:
+                new_kind = ConversationKind.CONVERSATION
+            elif has_self_speech is True and existing.kind == ConversationKind.BACKGROUND:
+                new_kind = ConversationKind.MONOLOGUE
             self._conn.execute(
-                "UPDATE transcripts SET full_text = ?, has_self_speech = ? WHERE transcript_id = ?",
-                (new_text, 1 if new_self else 0, transcript_id),
+                "UPDATE transcripts SET full_text = ?, has_self_speech = ?, kind = ? WHERE transcript_id = ?",
+                (new_text, 1 if new_self else 0, new_kind.value, transcript_id),
             )
             self._conn.commit()
             return self.get_transcript(transcript_id)
