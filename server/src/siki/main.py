@@ -15,7 +15,12 @@ from siki.analysis.proactive_runner import ProactivePrepRunner
 from siki.analysis.webhook_notifier import HandoffWebhookNotifier
 from siki.api.routes import router
 from siki.config import SikiSettings
+from siki.decision.base import DecisionGate
+from siki.decision.default_gate import DefaultDecisionGate
+from siki.decision.fast_lane import FastLaneService
+from siki.decision.jev_gate import JevDecisionGate
 from siki.mcp.server import create_mcp_server
+from siki.memory.palace import MemoryPalaceEngine
 from siki.pipeline.processor import AudioPipelineProcessor
 from siki.speaker.verifier import (
     SherpaCampplusExtractor,
@@ -32,6 +37,7 @@ def create_app(
     settings: SikiSettings | None = None,
     *,
     transcriber: Transcriber | None = None,
+    decision_gate: DecisionGate | None = None,
     mount_mcp: bool = True,
 ) -> FastAPI:
     cfg = settings or SikiSettings()
@@ -55,7 +61,27 @@ def create_app(
         extractor=extractor,
     )
     analysis_engine = AnalysisEngine(cfg)
-    proactive_runner = ProactivePrepRunner(cfg, db)
+    if decision_gate is not None:
+        gate = decision_gate
+    elif cfg.decision_backend == "jev" or (
+        cfg.decision_backend == "auto" and bool(cfg.jev_api_key.strip())
+    ):
+        gate = JevDecisionGate(cfg, fallback=DefaultDecisionGate(cfg))
+    else:
+        gate = DefaultDecisionGate(cfg)
+
+    memory_palace = MemoryPalaceEngine(
+        settings=cfg,
+        db=db,
+        analysis_engine=analysis_engine,
+        decision_gate=gate,
+    )
+    fast_lane = FastLaneService(
+        settings=cfg,
+        db=db,
+        decision_gate=gate,
+    )
+    proactive_runner = ProactivePrepRunner(cfg, db, memory_palace=memory_palace)
     webhook_notifier = HandoffWebhookNotifier(cfg)
     duet_bridge = ClaudeDuetMacBridge(cfg)
     processor = AudioPipelineProcessor(
@@ -65,6 +91,8 @@ def create_app(
         transcriber=stt,
         speaker_verifier=speaker_verifier,
         analysis_engine=analysis_engine,
+        memory_palace=memory_palace,
+        fast_lane=fast_lane,
         proactive_runner=proactive_runner,
         webhook_notifier=webhook_notifier,
         duet_bridge=duet_bridge,
@@ -105,6 +133,9 @@ def create_app(
     app.state.transcriber = stt
     app.state.speaker_verifier = speaker_verifier
     app.state.analysis_engine = analysis_engine
+    app.state.decision_gate = gate
+    app.state.memory_palace = memory_palace
+    app.state.fast_lane = fast_lane
     app.state.proactive_runner = proactive_runner
     app.state.webhook_notifier = webhook_notifier
     app.state.duet_bridge = duet_bridge

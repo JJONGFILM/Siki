@@ -30,9 +30,19 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class ExtractedFactDraft:
+    kind: str
+    content: str
+    fact_key: str = ""
+    source_excerpt: str = ""
+
+
+@dataclass
 class AnalysisOutput:
     context: AnalyzedContext
     handoffs: list[AgentHandoffEnvelope]
+    episode_title: str = ""
+    facts: list[ExtractedFactDraft] | None = None
 
 
 # Korean intent cues for zero-cost passthrough/baseline triage
@@ -183,26 +193,55 @@ class AnalysisEngine:
     def __init__(self, settings: SikiSettings) -> None:
         self.settings = settings
 
-    async def analyze(self, transcript: Transcript) -> AnalysisOutput:
+    async def analyze(
+        self,
+        transcript: Transcript,
+        *,
+        memory_context: dict | None = None,
+    ) -> AnalysisOutput:
         mode = AnalysisMode(self.settings.analysis_mode)
         if mode in (AnalysisMode.LOCAL_LLM, AnalysisMode.BYOK_API):
             try:
-                return await self._analyze_via_openai_compatible(transcript, mode)
+                return await self._analyze_via_openai_compatible(
+                    transcript, mode, memory_context=memory_context
+                )
             except Exception:
                 logger.warning("LLM API analysis failed; falling back to Korean triage", exc_info=True)
                 return self._analyze_passthrough(transcript, mode)
         if mode == AnalysisMode.CLI_PLUGIN:
             try:
-                return await self._analyze_via_cli_plugin(transcript)
+                return await self._analyze_via_cli_plugin(transcript, memory_context=memory_context)
             except Exception as exc:
                 logger.warning("CLI plugin analysis unavailable (%s); falling back to Korean triage", exc)
                 return self._analyze_passthrough(transcript, mode)
         return self._analyze_passthrough(transcript, mode)
 
+    @staticmethod
+    def _format_memory_context_block(memory_context: dict | None) -> str:
+        if not memory_context:
+            return ""
+        parts: list[str] = []
+        room_title = str(memory_context.get("room_title") or "").strip()
+        living_summary = str(memory_context.get("living_summary") or "").strip()
+        active_facts = [str(f).strip() for f in memory_context.get("active_facts", []) if str(f).strip()]
+        prior_prep = [str(p).strip() for p in memory_context.get("prior_prep_results", []) if str(p).strip()]
+        if room_title:
+            parts.append(f"관련 기억 궁전 주제: {room_title}")
+        if living_summary:
+            parts.append(f"기존 누적 요약: {living_summary}")
+        if active_facts:
+            parts.append("기존 확정 사실/취향:\n- " + "\n- ".join(active_facts[:6]))
+        if prior_prep:
+            parts.append("이전 조사 결과:\n- " + "\n- ".join(prior_prep[:3]))
+        return "\n".join(parts)
+
     def _build_system_prompt(self) -> str:
         return (
             "당신은 한국어 일상 대화 분석기 Siki입니다. 반드시 JSON 객체 하나만 출력하세요. "
-            "키: summary(문자열), entities(문자열 배열), "
+            "키: episode_title(짧은 한국어 주제명, 2~20자), summary(문자열), entities(문자열 배열), "
+            "facts([{kind: fact|decision|preference|open_question, "
+            "fact_key: 짧은 슬롯명(예: 여행지, 예산, 일정, 선호, 또는 빈 문자열), "
+            "content, source_excerpt}]), "
             "schedule_items([{title, start_iso, location, source_excerpt}]), "
             "task_items([{title, due_iso, notes, source_excerpt}]), "
             "handoffs([{target_agent: claude_duet|dot|grok_bot|pickle|any, "
@@ -214,12 +253,13 @@ class AnalysisEngine:
             "단순 확인 질문('40분에 출발?'), 농담·하소연, 대상 자체가 전혀 없는 파편은 "
             "절대 proactive_prep을 만들지 말고 handoffs를 빈 배열([])로 두거나 "
             "꼭 기록할 내용만 record로 남기세요. "
-            "반면 proactive_prep(실행 금지·조사/선제 제안 전용, target_agent=claude_duet)은 "
+            "반면 대화 전체 결론을 보고 proactive_prep"
+            "(실행 금지·조사/선제 제안 전용, target_agent=claude_duet)은 "
             "1) 명시적 조사·추천 요청('강남역 맛집 찾아줘', '동탄 산책 코스 찾아봐'), 또는 "
             "2) 구체적인 여행지·장소·상품·책·주제가 담긴 가벼운 계획·제안·아이디어"
             "('다음 주에 도쿄 가자고', '제주도 여행이나 갈까', '저 책 나중에 읽어봐야지')일 때 "
-            "반드시 생성하세요! 날짜·동행자 등 세부 조건이 빠져 있어도 여행지/대상이 명확하면 "
-            "항공권·숙소·날씨·추천 후보를 미리 조사해 제안할 수 있게 proactive_prep으로 만드세요. "
+            "반드시 생성하세요! 앞부분 계획을 뒷부분에서 철회/변경했다면 "
+            "최종 결론만 handoffs에 넣으세요. "
             "실제 예약·결제·주문·문자/이메일 발송·타인 초대처럼 명확한 실세계 실행 요청은 "
             "반드시 commit_action(예약/주문/결제는 target_agent=pickle)으로 분류하세요."
         )
@@ -299,7 +339,27 @@ class AnalysisEngine:
             ],
             sensitivity_level=sensitivity,
         )
-        return AnalysisOutput(context=context, handoffs=handoffs)
+        fact_drafts: list[ExtractedFactDraft] = []
+        for f_item in parsed.get("facts", []):
+            if not isinstance(f_item, dict):
+                continue
+            content = str(f_item.get("content", "")).strip()
+            if not content:
+                continue
+            fact_drafts.append(
+                ExtractedFactDraft(
+                    kind=str(f_item.get("kind", "fact")).strip().lower() or "fact",
+                    content=content,
+                    fact_key=str(f_item.get("fact_key", "")).strip(),
+                    source_excerpt=str(f_item.get("source_excerpt", content[:120])).strip(),
+                )
+            )
+        return AnalysisOutput(
+            context=context,
+            handoffs=handoffs,
+            episode_title=str(parsed.get("episode_title", "")).strip()[:60],
+            facts=fact_drafts or None,
+        )
 
     @staticmethod
     def _format_transcript_for_llm(transcript: Transcript) -> str:
@@ -322,10 +382,17 @@ class AnalysisEngine:
             lines.append(f"{label}: {txt}")
         return "\n".join(lines) if lines else transcript.full_text
 
-    async def _analyze_via_cli_plugin(self, transcript: Transcript) -> AnalysisOutput:
+    async def _analyze_via_cli_plugin(
+        self,
+        transcript: Transcript,
+        *,
+        memory_context: dict | None = None,
+    ) -> AnalysisOutput:
         """Analyze Korean transcript using the user's logged-in official CLI (e.g., `claude -p`)."""
         formatted = self._format_transcript_for_llm(transcript)
-        prompt = f"{self._build_system_prompt()}\n\n전사문:\n{formatted}"
+        ctx_block = self._format_memory_context_block(memory_context)
+        context_section = f"\n\n기존 기억 궁전 맥락:\n{ctx_block}" if ctx_block else ""
+        prompt = f"{self._build_system_prompt()}{context_section}\n\n전사문:\n{formatted}"
         argv = [
             self.settings.cli_command,
             "-p",
@@ -417,6 +484,8 @@ class AnalysisEngine:
         self,
         transcript: Transcript,
         mode: AnalysisMode,
+        *,
+        memory_context: dict | None = None,
     ) -> AnalysisOutput:
         if mode == AnalysisMode.LOCAL_LLM:
             base_url = f"{self.settings.ollama_base_url.rstrip('/')}/v1"
@@ -429,18 +498,11 @@ class AnalysisEngine:
             if not api_key:
                 raise ValueError("SIKI_LLM_API_KEY is required for byok_api mode")
 
-        system_prompt = (
-            "당신은 한국어 일상 대화 분석기 Siki입니다. 반드시 JSON으로만 답하세요. "
-            "키: summary(문자열), entities(문자열 배열), "
-            "schedule_items([{title, start_iso, location, source_excerpt}]), "
-            "task_items([{title, due_iso, notes, source_excerpt}]), "
-            "handoffs([{target_agent: claude_duet|dot|grok_bot|pickle|any, "
-            "action_tier: record|proactive_prep|commit_action, "
-            "topic: travel|work|shopping|life|general, instruction, source_excerpt}]). "
-            "topic은 여행(travel)·업무/개발(work)·쇼핑/구매(shopping)·"
-            "가족/식당/외출/생활(life)·그 외(general) 중 가장 알맞은 하나를 고르세요. "
-            "가벼운 언급·아이디어는 proactive_prep(실행 금지·조사만), "
-            "실제 예약·결제·메시지 발송·타인 초대는 반드시 commit_action으로 분류하세요."
+        system_prompt = self._build_system_prompt()
+        ctx_block = self._format_memory_context_block(memory_context)
+        formatted = self._format_transcript_for_llm(transcript)
+        user_content = (
+            f"기존 기억 궁전 맥락:\n{ctx_block}\n\n전사문:\n{formatted}" if ctx_block else formatted
         )
 
         async with httpx.AsyncClient(timeout=45.0) as client:
@@ -452,7 +514,7 @@ class AnalysisEngine:
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": transcript.full_text},
+                        {"role": "user", "content": user_content},
                     ],
                 },
             )

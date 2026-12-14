@@ -78,6 +78,26 @@ class SikiSettings(BaseSettings):
     duet_bridge_binary: str = ""
     duet_bridge_allow_switch: bool = True
 
+    # Episode Assembler & Memory Palace (topic-organized long-term memory)
+    memory_palace_enabled: bool = True
+    episode_silence_seconds: float = Field(default=75.0, ge=0.0, le=3600.0)
+    episode_continuity_window_minutes: int = Field(default=60, ge=1, le=1440)
+    episode_max_duration_seconds: float = Field(default=900.0, ge=30.0, le=7200.0)
+    episode_flush_poll_seconds: float = Field(default=5.0, ge=0.1, le=60.0)
+
+    # DecisionGate & Jev (TypeSafe AI System One) + Real-Time Fast Lane
+    decision_backend: Literal["auto", "default", "jev"] = "auto"
+    jev_api_key: str = ""
+    jev_base_url: str = "https://api.typesafe.ai"
+    jev_model: str = "jev-latest"
+    jev_timeout_seconds: float = Field(default=6.0, ge=0.5, le=30.0)
+    jev_curiosity_threshold: float = Field(default=0.65, ge=0.1, le=0.99)
+    jev_urgent_threshold: float = Field(default=0.65, ge=0.1, le=0.99)
+    jev_noise_threshold: float = Field(default=0.75, ge=0.1, le=0.99)
+    fast_lane_enabled: bool = True
+    fast_lane_cooldown_seconds: float = Field(default=15.0, ge=0.0, le=300.0)
+    fast_lane_context_utterances: int = Field(default=4, ge=0, le=10)
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "siki.db"

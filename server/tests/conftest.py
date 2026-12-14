@@ -47,6 +47,7 @@ def settings(tmp_path: Path) -> SikiSettings:
         speaker_backend="spectral",
         analysis_mode="passthrough",
         audio_retention_days=7,
+        episode_silence_seconds=0.0,
     )
 
 

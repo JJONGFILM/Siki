@@ -12,14 +12,17 @@ from siki.analysis.engine import AnalysisEngine
 from siki.analysis.proactive_runner import ProactivePrepRunner
 from siki.analysis.webhook_notifier import HandoffWebhookNotifier
 from siki.config import SikiSettings
+from siki.decision.fast_lane import FastLaneService
 from siki.domain.models import (
     ActionTier,
+    AgentHandoffEnvelope,
     AnalysisMode,
     ChunkStatus,
     ConversationKind,
     Transcript,
     TranscriptSegment,
 )
+from siki.memory.palace import FinalizedEpisodeResult, MemoryPalaceEngine
 from siki.speaker.verifier import AudioTooShortError, SpeakerVerifier
 from siki.storage.audio_store import AudioStore
 from siki.storage.database import SikiDatabase
@@ -41,6 +44,8 @@ class AudioPipelineProcessor:
         transcriber: Transcriber,
         speaker_verifier: SpeakerVerifier,
         analysis_engine: AnalysisEngine,
+        memory_palace: MemoryPalaceEngine | None = None,
+        fast_lane: FastLaneService | None = None,
         proactive_runner: ProactivePrepRunner | None = None,
         webhook_notifier: HandoffWebhookNotifier | None = None,
         duet_bridge: ClaudeDuetMacBridge | None = None,
@@ -51,6 +56,8 @@ class AudioPipelineProcessor:
         self.transcriber = transcriber
         self.speaker_verifier = speaker_verifier
         self.analysis_engine = analysis_engine
+        self.memory_palace = memory_palace
+        self.fast_lane = fast_lane
         self.proactive_runner = proactive_runner
         self.webhook_notifier = webhook_notifier
         self.duet_bridge = duet_bridge
@@ -58,6 +65,7 @@ class AudioPipelineProcessor:
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._worker_task: asyncio.Task[None] | None = None
         self._retention_task: asyncio.Task[None] | None = None
+        self._episode_flusher_task: asyncio.Task[None] | None = None
 
     def enqueue(self, chunk_id: str) -> None:
         self._queue.put_nowait(chunk_id)
@@ -69,15 +77,66 @@ class AudioPipelineProcessor:
                 self._queue.put_nowait(pending.chunk_id)
         self._worker_task = asyncio.create_task(self._worker_loop(), name="siki-pipeline-worker")
         self._retention_task = asyncio.create_task(self._retention_loop(), name="siki-retention-sweeper")
+        if self.memory_palace is not None and self.settings.memory_palace_enabled:
+            self._episode_flusher_task = asyncio.create_task(
+                self._episode_flusher_loop(),
+                name="siki-episode-flusher",
+            )
 
     async def stop(self) -> None:
-        for task in (self._worker_task, self._retention_task):
+        for task in (self._worker_task, self._retention_task, self._episode_flusher_task):
             if task is not None:
                 task.cancel()
                 try:
                     await task
                 except asyncio.CancelledError:
                     pass
+
+    async def _episode_flusher_loop(self) -> None:
+        while True:
+            try:
+                await self.flush_episodes(force=False)
+            except Exception:
+                logger.exception("Episode silence flusher failed")
+            await asyncio.sleep(self.settings.episode_flush_poll_seconds)
+
+    async def flush_episodes(self, *, force: bool = False) -> list[FinalizedEpisodeResult]:
+        if self.memory_palace is None or not self.settings.memory_palace_enabled:
+            return []
+        results = await self.memory_palace.flush_due_episodes(force=force)
+        for res in results:
+            for handoff in res.handoffs:
+                self._dispatch_handoff(handoff)
+        return results
+
+    def _dispatch_handoff(self, handoff: AgentHandoffEnvelope) -> None:
+        if handoff.action_tier != ActionTier.PROACTIVE_PREP:
+            return
+        if self.duet_bridge is not None and self.duet_bridge.enabled:
+            dt = asyncio.create_task(
+                self.duet_bridge.notify(handoff),
+                name=f"siki-duet-{handoff.handoff_id}",
+            )
+            self._bg_tasks.add(dt)
+            dt.add_done_callback(self._bg_tasks.discard)
+        if self.webhook_notifier is not None and self.webhook_notifier.enabled:
+            wt = asyncio.create_task(
+                self.webhook_notifier.notify(handoff),
+                name=f"siki-webhook-{handoff.handoff_id}",
+            )
+            self._bg_tasks.add(wt)
+            wt.add_done_callback(self._bg_tasks.discard)
+        if (
+            self.proactive_runner is not None
+            and self.settings.proactive_auto_run
+            and self.settings.analysis_mode == AnalysisMode.CLI_PLUGIN.value
+        ):
+            t = asyncio.create_task(
+                self.proactive_runner.run_for_handoff(handoff.handoff_id),
+                name=f"siki-prep-{handoff.handoff_id}",
+            )
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
 
     async def _worker_loop(self) -> None:
         while True:
@@ -111,6 +170,7 @@ class AudioPipelineProcessor:
         chunk_id: str,
         *,
         bypass_pre_gate: bool = False,
+        flush_episode: bool = False,
     ) -> Transcript | None:
         chunk = self.db.get_chunk(chunk_id)
         if not chunk or not chunk.audio_path:
@@ -286,36 +346,34 @@ class AudioPipelineProcessor:
             transcript = self.db.save_transcript(transcript)
 
             if kind != ConversationKind.BACKGROUND and transcript.full_text.strip():
-                analysis_out = await self.analysis_engine.analyze(transcript)
-                self.db.save_analysis(analysis_out.context)
-                for handoff in analysis_out.handoffs:
-                    self.db.save_handoff(handoff)
-                    if handoff.action_tier == ActionTier.PROACTIVE_PREP:
-                        if self.duet_bridge is not None and self.duet_bridge.enabled:
-                            dt = asyncio.create_task(
-                                self.duet_bridge.notify(handoff),
-                                name=f"siki-duet-{handoff.handoff_id}",
-                            )
-                            self._bg_tasks.add(dt)
-                            dt.add_done_callback(self._bg_tasks.discard)
-                        if self.webhook_notifier is not None and self.webhook_notifier.enabled:
-                            wt = asyncio.create_task(
-                                self.webhook_notifier.notify(handoff),
-                                name=f"siki-webhook-{handoff.handoff_id}",
-                            )
-                            self._bg_tasks.add(wt)
-                            wt.add_done_callback(self._bg_tasks.discard)
-                        if (
-                            self.proactive_runner is not None
-                            and self.settings.proactive_auto_run
-                            and self.settings.analysis_mode == AnalysisMode.CLI_PLUGIN.value
-                        ):
-                            t = asyncio.create_task(
-                                self.proactive_runner.run_for_handoff(handoff.handoff_id),
-                                name=f"siki-prep-{handoff.handoff_id}",
-                            )
-                            self._bg_tasks.add(t)
-                            t.add_done_callback(self._bg_tasks.discard)
+                # System-1 Fast Lane: catch instant curiosity / urgent commands without waiting for silence
+                if self.fast_lane is not None and self.settings.fast_lane_enabled:
+                    try:
+                        fl_res = await self.fast_lane.evaluate_and_emit(chunk, transcript)
+                        if fl_res.handoff is not None:
+                            self._dispatch_handoff(fl_res.handoff)
+                    except Exception:
+                        logger.warning(
+                            "Fast Lane evaluation failed for %s; continuing to Deep Lane",
+                            chunk_id,
+                            exc_info=True,
+                        )
+
+                if self.memory_palace is not None and self.settings.memory_palace_enabled:
+                    finalized_results = await self.memory_palace.ingest_transcript(
+                        chunk,
+                        transcript,
+                        flush_now=flush_episode,
+                    )
+                    for res in finalized_results:
+                        for handoff in res.handoffs:
+                            self._dispatch_handoff(handoff)
+                else:
+                    analysis_out = await self.analysis_engine.analyze(transcript)
+                    self.db.save_analysis(analysis_out.context)
+                    for handoff in analysis_out.handoffs:
+                        self.db.save_handoff(handoff)
+                        self._dispatch_handoff(handoff)
 
             self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
             return transcript

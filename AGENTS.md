@@ -136,7 +136,9 @@ Siki는 외부 에이전트의 **선제적 유용함**과 **실세계 실행의 
 3. **`AnalyzedContext`**
    - `analysisId`, `transcriptId`, `analysisMode` (`local_llm` | `byok_api` | `cli_plugin` | `passthrough`), `summary`, `entities[]`, `scheduleItems[]`, `taskItems[]`, `sensitivityLevel` (`low` | `medium` | `high`)
 4. **`AgentHandoffEnvelope`**
-   - `handoffId`, `targetAgent` (`claude_duet` | `dot` | `grok_bot` | `pickle` | `any`), `actionTier` (`record` | `proactive_prep` | `commit_action`), `executionAllowed` (`boolean`), `requiresApproval` (`boolean`), `approvalState` (`not_required` | `pending` | `approved` | `rejected`), `instruction`, `structuredPayload`, `sourceExcerpt`, `deliveryStatus`
+   - `handoffId`, `targetAgent` (`claude_duet` | `dot` | `grok_bot` | `pickle` | `any`), `actionTier` (`record` | `proactive_prep` | `commit_action`), `executionAllowed` (`boolean`), `requiresApproval` (`boolean`), `approvalState` (`not_required` | `pending` | `approved` | `rejected`), `instruction`, `structuredPayload` (`memory_context` 포함), `sourceExcerpt`, `deliveryStatus`
+5. **`ConversationEpisode` / `MemoryRoom` / `MemoryFact` (기억 궁전)**
+   - 조각난 VAD `Transcript`를 침묵 윈도우 + 직전 주제 연속성 판단(`continue` / `split` / `new`)으로 하나의 `ConversationEpisode`로 조립한 뒤, 주제별 살아있는 방(`MemoryRoom`)과 이력 관리되는 사실(`MemoryFact`, `fact_key` 기반 자동 `superseded`)로 축적합니다. 상세 스펙은 [docs/memory-palace.md](docs/memory-palace.md)를 참고합니다.
 
 ---
 

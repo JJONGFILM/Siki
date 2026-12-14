@@ -16,9 +16,16 @@ from siki.domain.models import (
     ApprovalState,
     AudioChunk,
     ChunkStatus,
+    ContinuityAction,
+    ConversationEpisode,
     ConversationKind,
     DeliveryStatus,
     DeviceType,
+    EpisodeStatus,
+    MemoryFact,
+    MemoryFactKind,
+    MemoryFactStatus,
+    MemoryRoom,
     ScheduleItem,
     SensitivityLevel,
     SpeechMemoryTerm,
@@ -169,6 +176,73 @@ class SikiDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_corrections_created_at
                     ON transcript_corrections(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS memory_rooms (
+                    room_id TEXT PRIMARY KEY,
+                    slug TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    living_summary TEXT NOT NULL,
+                    keywords_json TEXT NOT NULL,
+                    episode_count INTEGER NOT NULL DEFAULT 0,
+                    last_episode_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_rooms_updated_at
+                    ON memory_rooms(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_memory_rooms_domain
+                    ON memory_rooms(domain, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS episodes (
+                    episode_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    topic_bucket TEXT NOT NULL,
+                    room_id TEXT,
+                    continuity_action TEXT,
+                    merged_into_episode_id TEXT,
+                    transcript_ids_json TEXT NOT NULL,
+                    combined_text TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    entities_json TEXT NOT NULL,
+                    schedule_items_json TEXT NOT NULL,
+                    task_items_json TEXT NOT NULL,
+                    has_self_speech INTEGER NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ended_at TEXT NOT NULL,
+                    finalized_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (room_id) REFERENCES memory_rooms(room_id) ON DELETE SET NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_episodes_status_updated
+                    ON episodes(status, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_episodes_ended_at
+                    ON episodes(ended_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_episodes_room_id
+                    ON episodes(room_id, ended_at DESC);
+
+                CREATE TABLE IF NOT EXISTS memory_facts (
+                    fact_id TEXT PRIMARY KEY,
+                    room_id TEXT NOT NULL,
+                    episode_id TEXT,
+                    kind TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    fact_key TEXT NOT NULL,
+                    superseded_by TEXT,
+                    source_excerpt TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY (room_id) REFERENCES memory_rooms(room_id) ON DELETE CASCADE,
+                    FOREIGN KEY (episode_id) REFERENCES episodes(episode_id) ON DELETE SET NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_facts_room_status
+                    ON memory_facts(room_id, status, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_memory_facts_episode
+                    ON memory_facts(episode_id);
                 """
             )
             self._conn.commit()
@@ -278,7 +352,7 @@ class SikiDatabase:
             return paths
 
     def forget_recent(self, minutes: int, now: datetime | None = None) -> tuple[int, list[str]]:
-        """Privacy Forget Window: delete chunks, transcripts, analyses & handoffs from last N minutes."""
+        """Privacy Forget Window: delete chunks, transcripts, episodes & facts from last N minutes."""
         cutoff_dt = (now or utc_now()) - timedelta(minutes=minutes)
         cutoff = _dt_to_iso(cutoff_dt)
         with self._lock:
@@ -288,7 +362,43 @@ class SikiDatabase:
             ).fetchall()
             paths = [r["audio_path"] for r in rows if r["audio_path"]]
             if rows:
-                ids = [(r["chunk_id"],) for r in rows]
+                chunk_ids = [r["chunk_id"] for r in rows]
+                placeholders = ",".join("?" for _ in chunk_ids)
+                tr_rows = self._conn.execute(
+                    f"SELECT transcript_id FROM transcripts WHERE chunk_id IN ({placeholders})",
+                    chunk_ids,
+                ).fetchall()
+                forgotten_tr_ids = {r["transcript_id"] for r in tr_rows}
+
+                # Clean episodes and memory facts derived from forgotten transcripts
+                if forgotten_tr_ids:
+                    ep_rows = self._conn.execute(
+                        "SELECT episode_id, transcript_ids_json, room_id FROM episodes"
+                    ).fetchall()
+                    affected_rooms: set[str] = set()
+                    for ep_row in ep_rows:
+                        tr_ids = list(json.loads(ep_row["transcript_ids_json"]))
+                        if not any(tid in forgotten_tr_ids for tid in tr_ids):
+                            continue
+                        remaining = [tid for tid in tr_ids if tid not in forgotten_tr_ids]
+                        ep_id = ep_row["episode_id"]
+                        if ep_row["room_id"]:
+                            affected_rooms.add(ep_row["room_id"])
+                        if not remaining:
+                            self._conn.execute("DELETE FROM memory_facts WHERE episode_id = ?", (ep_id,))
+                            self._conn.execute("DELETE FROM episodes WHERE episode_id = ?", (ep_id,))
+                        else:
+                            self._conn.execute(
+                                (
+                                    "UPDATE episodes SET transcript_ids_json = ?, updated_at = ? "
+                                    "WHERE episode_id = ?"
+                                ),
+                                (json.dumps(remaining, ensure_ascii=False), _dt_to_iso(utc_now()), ep_id),
+                            )
+                    for room_id in affected_rooms:
+                        self._recompute_room_episode_count(room_id)
+
+                ids = [(cid,) for cid in chunk_ids]
                 self._conn.executemany("DELETE FROM audio_chunks WHERE chunk_id = ?", ids)
                 self._conn.commit()
             return len(rows), paths
@@ -782,6 +892,463 @@ class SikiDatabase:
             return self.get_transcript(transcript_id)
 
     # ------------------------------------------------------------------
+    # Memory Palace: Conversation Episodes, Memory Rooms & Memory Facts
+    # ------------------------------------------------------------------
+
+    def save_episode(self, episode: ConversationEpisode) -> ConversationEpisode:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO episodes (
+                    episode_id, session_id, status, title, topic_bucket,
+                    room_id, continuity_action, merged_into_episode_id,
+                    transcript_ids_json, combined_text, summary,
+                    entities_json, schedule_items_json, task_items_json,
+                    has_self_speech, started_at, ended_at, finalized_at,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(episode_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    status = excluded.status,
+                    title = excluded.title,
+                    topic_bucket = excluded.topic_bucket,
+                    room_id = excluded.room_id,
+                    continuity_action = excluded.continuity_action,
+                    merged_into_episode_id = excluded.merged_into_episode_id,
+                    transcript_ids_json = excluded.transcript_ids_json,
+                    combined_text = excluded.combined_text,
+                    summary = excluded.summary,
+                    entities_json = excluded.entities_json,
+                    schedule_items_json = excluded.schedule_items_json,
+                    task_items_json = excluded.task_items_json,
+                    has_self_speech = excluded.has_self_speech,
+                    started_at = excluded.started_at,
+                    ended_at = excluded.ended_at,
+                    finalized_at = excluded.finalized_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    episode.episode_id,
+                    episode.session_id,
+                    episode.status.value,
+                    episode.title,
+                    episode.topic_bucket,
+                    episode.room_id,
+                    episode.continuity_action.value if episode.continuity_action else None,
+                    episode.merged_into_episode_id,
+                    json.dumps(episode.transcript_ids, ensure_ascii=False),
+                    episode.combined_text,
+                    episode.summary,
+                    json.dumps(episode.entities, ensure_ascii=False),
+                    json.dumps([s.model_dump() for s in episode.schedule_items], ensure_ascii=False),
+                    json.dumps([t.model_dump() for t in episode.task_items], ensure_ascii=False),
+                    1 if episode.has_self_speech else 0,
+                    _dt_to_iso(episode.started_at),
+                    _dt_to_iso(episode.ended_at),
+                    _dt_to_iso(episode.finalized_at) if episode.finalized_at else None,
+                    _dt_to_iso(episode.created_at),
+                    _dt_to_iso(episode.updated_at),
+                ),
+            )
+            self._conn.commit()
+            return episode
+
+    def get_episode(self, episode_id: str) -> ConversationEpisode | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM episodes WHERE episode_id = ?",
+                (episode_id,),
+            ).fetchone()
+            return self._row_to_episode(row) if row else None
+
+    def get_latest_open_episode(self, session_id: str | None = None) -> ConversationEpisode | None:
+        with self._lock:
+            if session_id:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM episodes
+                    WHERE status = ? AND session_id = ?
+                    ORDER BY updated_at DESC LIMIT 1
+                    """,
+                    (EpisodeStatus.OPEN.value, session_id),
+                ).fetchone()
+                if row:
+                    return self._row_to_episode(row)
+            row = self._conn.execute(
+                """
+                SELECT * FROM episodes
+                WHERE status = ?
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                (EpisodeStatus.OPEN.value,),
+            ).fetchone()
+            return self._row_to_episode(row) if row else None
+
+    def list_open_episodes(self) -> list[ConversationEpisode]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM episodes WHERE status = ? ORDER BY started_at ASC",
+                (EpisodeStatus.OPEN.value,),
+            ).fetchall()
+            return [self._row_to_episode(r) for r in rows]
+
+    def get_latest_finalized_episode(
+        self,
+        *,
+        within_minutes: int | None = None,
+        before: datetime | None = None,
+        exclude_episode_id: str | None = None,
+    ) -> ConversationEpisode | None:
+        clauses = ["status = ?"]
+        params: list[object] = [EpisodeStatus.FINALIZED.value]
+        if exclude_episode_id:
+            clauses.append("episode_id != ?")
+            params.append(exclude_episode_id)
+        if within_minutes is not None:
+            ref = before or utc_now()
+            cutoff = _dt_to_iso(ref - timedelta(minutes=within_minutes))
+            clauses.append("ended_at >= ?")
+            params.append(cutoff)
+        sql = f"SELECT * FROM episodes WHERE {' AND '.join(clauses)} ORDER BY ended_at DESC LIMIT 1"
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+            return self._row_to_episode(row) if row else None
+
+    def list_episodes(
+        self,
+        *,
+        limit: int = 30,
+        status: EpisodeStatus | None = None,
+        room_id: str | None = None,
+        include_merged: bool = False,
+        query: str | None = None,
+    ) -> list[ConversationEpisode]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status.value)
+        elif not include_merged:
+            clauses.append("status != ?")
+            params.append(EpisodeStatus.MERGED.value)
+        if room_id:
+            clauses.append("room_id = ?")
+            params.append(room_id)
+        if query:
+            like = f"%{query}%"
+            clauses.append("(title LIKE ? OR summary LIKE ? OR combined_text LIKE ?)")
+            params.extend([like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM episodes {where} ORDER BY ended_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_episode(r) for r in rows]
+
+    def get_transcripts_by_ids(self, transcript_ids: list[str]) -> list[Transcript]:
+        if not transcript_ids:
+            return []
+        placeholders = ",".join("?" for _ in transcript_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM transcripts WHERE transcript_id IN ({placeholders})",
+                transcript_ids,
+            ).fetchall()
+            by_id = {r["transcript_id"]: self._row_to_transcript(r) for r in rows}
+            return [by_id[tid] for tid in transcript_ids if tid in by_id]
+
+    def save_memory_room(self, room: MemoryRoom) -> MemoryRoom:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO memory_rooms (
+                    room_id, slug, title, domain, living_summary,
+                    keywords_json, episode_count, last_episode_id,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id) DO UPDATE SET
+                    slug = excluded.slug,
+                    title = excluded.title,
+                    domain = excluded.domain,
+                    living_summary = excluded.living_summary,
+                    keywords_json = excluded.keywords_json,
+                    episode_count = excluded.episode_count,
+                    last_episode_id = excluded.last_episode_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    room.room_id,
+                    room.slug,
+                    room.title,
+                    room.domain,
+                    room.living_summary,
+                    json.dumps(room.keywords, ensure_ascii=False),
+                    room.episode_count,
+                    room.last_episode_id,
+                    _dt_to_iso(room.created_at),
+                    _dt_to_iso(room.updated_at),
+                ),
+            )
+            self._conn.commit()
+            return room
+
+    def get_memory_room(self, room_id: str) -> MemoryRoom | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memory_rooms WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            return self._row_to_memory_room(row) if row else None
+
+    def get_memory_room_by_slug(self, slug: str) -> MemoryRoom | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memory_rooms WHERE slug = ?",
+                (slug,),
+            ).fetchone()
+            return self._row_to_memory_room(row) if row else None
+
+    def list_memory_rooms(
+        self,
+        *,
+        limit: int = 30,
+        domain: str | None = None,
+        query: str | None = None,
+    ) -> list[MemoryRoom]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if domain:
+            clauses.append("domain = ?")
+            params.append(domain)
+        if query:
+            like = f"%{query}%"
+            clauses.append("(title LIKE ? OR living_summary LIKE ? OR keywords_json LIKE ?)")
+            params.extend([like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM memory_rooms {where} ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_memory_room(r) for r in rows]
+
+    def update_memory_room_fields(
+        self,
+        room_id: str,
+        *,
+        title: str | None = None,
+        domain: str | None = None,
+        living_summary: str | None = None,
+        keywords: list[str] | None = None,
+    ) -> MemoryRoom | None:
+        with self._lock:
+            room = self.get_memory_room(room_id)
+            if not room:
+                return None
+            new_title = title.strip() if title is not None and title.strip() else room.title
+            new_domain = domain.strip().lower() if domain is not None and domain.strip() else room.domain
+            new_summary = living_summary.strip() if living_summary is not None else room.living_summary
+            updated = room.model_copy(
+                update={
+                    "title": new_title,
+                    "domain": new_domain,
+                    "living_summary": new_summary,
+                    "keywords": keywords if keywords is not None else room.keywords,
+                    "updated_at": utc_now(),
+                }
+            )
+            return self.save_memory_room(updated)
+
+    def merge_memory_rooms(self, source_room_id: str, target_room_id: str) -> MemoryRoom | None:
+        """Merge source_room into target_room, reassigning episodes & facts and deleting source."""
+        if source_room_id == target_room_id:
+            return self.get_memory_room(target_room_id)
+        with self._lock:
+            src = self.get_memory_room(source_room_id)
+            dst = self.get_memory_room(target_room_id)
+            if not src or not dst:
+                return None
+            now_iso = _dt_to_iso(utc_now())
+            self._conn.execute(
+                "UPDATE episodes SET room_id = ?, updated_at = ? WHERE room_id = ?",
+                (target_room_id, now_iso, source_room_id),
+            )
+            self._conn.execute(
+                "UPDATE memory_facts SET room_id = ?, updated_at = ? WHERE room_id = ?",
+                (target_room_id, now_iso, source_room_id),
+            )
+            merged_keywords = list(dict.fromkeys([*dst.keywords, *src.keywords]))[:20]
+            merged_summary = dst.living_summary
+            if src.living_summary and src.living_summary not in dst.living_summary:
+                merged_summary = (
+                    f"{dst.living_summary}\n{src.living_summary}".strip()
+                    if dst.living_summary
+                    else src.living_summary
+                )[:1200]
+            self._conn.execute(
+                (
+                    "UPDATE memory_rooms SET living_summary = ?, keywords_json = ?, updated_at = ? "
+                    "WHERE room_id = ?"
+                ),
+                (merged_summary, json.dumps(merged_keywords, ensure_ascii=False), now_iso, target_room_id),
+            )
+            self._conn.execute("DELETE FROM memory_rooms WHERE room_id = ?", (source_room_id,))
+            self._recompute_room_episode_count(target_room_id)
+            self._conn.commit()
+            return self.get_memory_room(target_room_id)
+
+    def _recompute_room_episode_count(self, room_id: str) -> None:
+        row = self._conn.execute(
+            """
+            SELECT COUNT(*) AS cnt, MAX(episode_id) AS last_ep
+            FROM episodes
+            WHERE room_id = ? AND status = ?
+            """,
+            (room_id, EpisodeStatus.FINALIZED.value),
+        ).fetchone()
+        cnt = int(row["cnt"]) if row else 0
+        latest = self._conn.execute(
+            """
+            SELECT episode_id FROM episodes
+            WHERE room_id = ? AND status = ?
+            ORDER BY ended_at DESC LIMIT 1
+            """,
+            (room_id, EpisodeStatus.FINALIZED.value),
+        ).fetchone()
+        last_ep = latest["episode_id"] if latest else None
+        self._conn.execute(
+            (
+                "UPDATE memory_rooms SET episode_count = ?, last_episode_id = ?, updated_at = ? "
+                "WHERE room_id = ?"
+            ),
+            (cnt, last_ep, _dt_to_iso(utc_now()), room_id),
+        )
+
+    def save_memory_fact(self, fact: MemoryFact) -> MemoryFact:
+        """Persist a MemoryFact, superseding older active facts with the same fact_key in the room."""
+        now_iso = _dt_to_iso(utc_now())
+        with self._lock:
+            # Avoid exact duplicate active fact in the same room
+            dup = self._conn.execute(
+                """
+                SELECT * FROM memory_facts
+                WHERE room_id = ? AND status = ? AND kind = ? AND content = ?
+                LIMIT 1
+                """,
+                (fact.room_id, MemoryFactStatus.ACTIVE.value, fact.kind.value, fact.content),
+            ).fetchone()
+            if dup:
+                return self._row_to_memory_fact(dup)
+
+            # Supersede older active facts sharing the same non-empty semantic fact_key
+            if fact.fact_key.strip():
+                self._conn.execute(
+                    """
+                    UPDATE memory_facts
+                    SET status = ?, superseded_by = ?, updated_at = ?
+                    WHERE room_id = ? AND status = ? AND fact_key = ? AND fact_id != ?
+                    """,
+                    (
+                        MemoryFactStatus.SUPERSEDED.value,
+                        fact.fact_id,
+                        now_iso,
+                        fact.room_id,
+                        MemoryFactStatus.ACTIVE.value,
+                        fact.fact_key.strip(),
+                        fact.fact_id,
+                    ),
+                )
+
+            self._conn.execute(
+                """
+                INSERT INTO memory_facts (
+                    fact_id, room_id, episode_id, kind, status, content,
+                    fact_key, superseded_by, source_excerpt, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(fact_id) DO UPDATE SET
+                    room_id = excluded.room_id,
+                    episode_id = excluded.episode_id,
+                    kind = excluded.kind,
+                    status = excluded.status,
+                    content = excluded.content,
+                    fact_key = excluded.fact_key,
+                    superseded_by = excluded.superseded_by,
+                    source_excerpt = excluded.source_excerpt,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    fact.fact_id,
+                    fact.room_id,
+                    fact.episode_id,
+                    fact.kind.value,
+                    fact.status.value,
+                    fact.content,
+                    fact.fact_key.strip(),
+                    fact.superseded_by,
+                    fact.source_excerpt,
+                    _dt_to_iso(fact.created_at),
+                    _dt_to_iso(fact.updated_at),
+                ),
+            )
+            self._conn.commit()
+            return fact
+
+    def list_memory_facts(
+        self,
+        *,
+        room_id: str | None = None,
+        episode_id: str | None = None,
+        kind: MemoryFactKind | None = None,
+        include_superseded: bool = False,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[MemoryFact]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if room_id:
+            clauses.append("room_id = ?")
+            params.append(room_id)
+        if episode_id:
+            clauses.append("episode_id = ?")
+            params.append(episode_id)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind.value)
+        if not include_superseded:
+            clauses.append("status = ?")
+            params.append(MemoryFactStatus.ACTIVE.value)
+        if query:
+            like = f"%{query}%"
+            clauses.append("(content LIKE ? OR fact_key LIKE ? OR source_excerpt LIKE ?)")
+            params.extend([like, like, like])
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM memory_facts {where} ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._row_to_memory_fact(r) for r in rows]
+
+    def delete_memory_fact(self, fact_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM memory_facts WHERE fact_id = ?", (fact_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def search_memory_palace(self, query: str, *, limit: int = 10) -> dict[str, object]:
+        """Unified search across Memory Rooms, active Memory Facts, and finalized Episodes."""
+        clean = query.strip()
+        if not clean:
+            return {"query": "", "rooms": [], "facts": [], "episodes": []}
+        rooms = self.list_memory_rooms(limit=limit, query=clean)
+        facts = self.list_memory_facts(limit=limit, query=clean, include_superseded=False)
+        episodes = self.list_episodes(limit=limit, status=EpisodeStatus.FINALIZED, query=clean)
+        return {
+            "query": clean,
+            "rooms": [r.model_dump(mode="json") for r in rooms],
+            "facts": [f.model_dump(mode="json") for f in facts],
+            "episodes": [e.model_dump(mode="json") for e in episodes],
+        }
+
+    # ------------------------------------------------------------------
     # Row mappers
     # ------------------------------------------------------------------
 
@@ -862,6 +1429,64 @@ class SikiDatabase:
             is_self=bool(row["is_self"]),
             sample_duration_seconds=row["sample_duration_seconds"],
             embedding=json.loads(row["embedding_json"]),
+            created_at=_iso_to_dt(row["created_at"]),
+            updated_at=_iso_to_dt(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_episode(row: sqlite3.Row) -> ConversationEpisode:
+        return ConversationEpisode(
+            episode_id=row["episode_id"],
+            session_id=row["session_id"],
+            status=EpisodeStatus(row["status"]),
+            title=row["title"],
+            topic_bucket=row["topic_bucket"],
+            room_id=row["room_id"],
+            continuity_action=(
+                ContinuityAction(row["continuity_action"]) if row["continuity_action"] else None
+            ),
+            merged_into_episode_id=row["merged_into_episode_id"],
+            transcript_ids=json.loads(row["transcript_ids_json"]),
+            combined_text=row["combined_text"],
+            summary=row["summary"],
+            entities=json.loads(row["entities_json"]),
+            schedule_items=[ScheduleItem(**i) for i in json.loads(row["schedule_items_json"])],
+            task_items=[TaskItem(**i) for i in json.loads(row["task_items_json"])],
+            has_self_speech=bool(row["has_self_speech"]),
+            started_at=_iso_to_dt(row["started_at"]),
+            ended_at=_iso_to_dt(row["ended_at"]),
+            finalized_at=_iso_to_dt(row["finalized_at"]) if row["finalized_at"] else None,
+            created_at=_iso_to_dt(row["created_at"]),
+            updated_at=_iso_to_dt(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_memory_room(row: sqlite3.Row) -> MemoryRoom:
+        return MemoryRoom(
+            room_id=row["room_id"],
+            slug=row["slug"],
+            title=row["title"],
+            domain=row["domain"],
+            living_summary=row["living_summary"],
+            keywords=json.loads(row["keywords_json"]),
+            episode_count=int(row["episode_count"]),
+            last_episode_id=row["last_episode_id"],
+            created_at=_iso_to_dt(row["created_at"]),
+            updated_at=_iso_to_dt(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_memory_fact(row: sqlite3.Row) -> MemoryFact:
+        return MemoryFact(
+            fact_id=row["fact_id"],
+            room_id=row["room_id"],
+            episode_id=row["episode_id"],
+            kind=MemoryFactKind(row["kind"]),
+            status=MemoryFactStatus(row["status"]),
+            content=row["content"],
+            fact_key=row["fact_key"],
+            superseded_by=row["superseded_by"],
+            source_excerpt=row["source_excerpt"],
             created_at=_iso_to_dt(row["created_at"]),
             updated_at=_iso_to_dt(row["updated_at"]),
         )
