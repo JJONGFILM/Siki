@@ -26,7 +26,8 @@ jobs:
         with:
           script: |
             const run = context.payload.workflow_run;
-            if (run.path !== '.github/workflows/checks.yml' || run.pull_requests.length !== 1) {
+            if (!run.head_branch.startsWith('task/') || run.path !== '.github/workflows/checks.yml' ||
+                run.pull_requests.length !== 1) {
               return core.notice('No unique pull request for Siki checks.');
             }
             const [tested] = run.pull_requests;
