@@ -3,6 +3,7 @@ package com.siki.app.ui
 import com.siki.app.data.TranscriptSegmentItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -62,5 +63,23 @@ class SikiUiFormattersTest {
         assertEquals(DialogueLine("나", true, "오늘 저녁 뭐 먹을까?"), lines[0])
         assertEquals(DialogueLine("상대방", false, "일식 어때? 강남역 근처로."), lines[1])
         assertEquals(DialogueLine("나", true, "좋아!"), lines[2])
+    }
+
+    @Test
+    fun parsesSikiDesktopQrPairingUri() {
+        val uri = "siki://pair?v=1&server=http%3A%2F%2F100.64.10.5%3A8765&lan=http%3A%2F%2F192.168.0.12%3A8765&key=siki-key-99"
+        val parsed = parseSikiPairingUri(uri)
+        assertEquals(
+            SikiPairingPayload(
+                serverUrl = "http://100.64.10.5:8765",
+                lanUrl = "http://192.168.0.12:8765",
+                apiKey = "siki-key-99",
+            ),
+            parsed,
+        )
+
+        val plain = parseSikiPairingUri("https://siki.example.com/")
+        assertEquals("https://siki.example.com", plain?.serverUrl)
+        assertNull(parseSikiPairingUri("not-a-valid-pairing-link"))
     }
 }

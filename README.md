@@ -21,7 +21,21 @@
 
 ## 빠른 시작 (Quick Start)
 
-### 1. 서버 실행 (Docker Compose)
+### 1. macOS 데스크탑 앱으로 원클릭 설치 (추천)
+
+터미널 없이 **Siki 메뉴바 앱**으로 서버 실행, QR 폰 연결, MCP 주소 복사까지 한 번에 끝낼 수 있습니다.
+
+```bash
+./scripts/build-macos-app.sh
+# data/releases/Siki-macOS.dmg 생성 → Siki.app을 응용 프로그램 폴더로 드래그
+```
+
+1. 상단 메뉴바의 **Siki** 앱을 열고 **음성 인식** 탭에서 원하는 엔진(Gemini 또는 무료 로컬 MLX/Whisper)을 선택합니다.
+2. **저장 및 서버 적용**을 누르면 백그라운드 서버가 자동으로 시작됩니다.
+3. **폰 연결 (QR)** 탭의 QR 코드를 Android Siki 앱(`설정 → QR 코드로 PC 연결`)으로 스캔하면 집 Wi-Fi·외출 주소·보안 키가 자동 입력됩니다.
+4. **외부 에이전트** 탭에서 MCP 주소를 원클릭 복사해 Claude Duet · Dot · Grok Bot · 피클에 붙여넣습니다.
+
+### 2. Docker Compose / CLI로 실행 (Linux · VPS · 고급 사용자)
 
 ```bash
 cp .env.example .env
@@ -39,20 +53,11 @@ uv run uvicorn siki.main:app --host 0.0.0.0 --port 8765 --reload
 
 서버 상태 확인: `http://localhost:8765/health`
 
-### 2. MCP 서버 연결 (Claude Duet / Grok Bot / 피클 데스크탑 / Dot)
+### 3. Android 앱 (`clients/android/`)
 
-- **Streamable HTTP MCP 엔드포인트**: `http://<YOUR_SERVER>:8765/mcp`
-- **로컬 stdio MCP 실행**:
-  ```bash
-  cd server && uv run python -m siki.mcp.server
-  ```
-
-### 3. Android 앱 빌드 (`clients/android/`)
-
-1. Android Studio에서 `clients/android/` 폴더를 엽니다.
-2. 기기를 연결하거나 에뮬레이터를 실행해 앱을 설치합니다.
-3. 앱 설정에서 Siki 서버 주소(예: `http://192.168.0.x:8765` 또는 Tailscale `https://your-host.ts.net`)와 API 키를 입력합니다.
-4. **내 목소리 30초 등록**을 완료한 뒤 상시 녹음을 켭니다.
+1. Android Studio 또는 `./scripts/publish-android.sh`로 APK를 빌드해 설치합니다.
+2. 앱 `설정` 탭에서 **`QR 코드로 PC 연결`**을 눌러 맥 Siki 앱의 QR 코드를 스캔하거나, `siki://pair?...` 링크를 열어 바로 연결합니다.
+3. **내 목소리 30초 등록**을 완료한 뒤 상시 녹음을 켭니다.
 
 ---
 
@@ -63,8 +68,11 @@ Siki/
 ├── AGENTS.md                  # 제품 비전, 확정 아키텍처, 에이전트 작업 기준
 ├── docs/reference-analysis.md # Omi · Chronicle · Sherpa-ONNX 구조 분석
 ├── docker-compose.yml         # Self-hostable 서버 원클릭 실행
+├── scripts/                   # macOS DMG 패키징, Android OTA 배포, Duet 브리지 빌드
 ├── server/                    # Python (FastAPI) 코어 서버 + STT + 화자 인식 + 내장 MCP 서버
-├── clients/android/           # Kotlin + Jetpack Compose Android 앱 (1차 클라이언트)
+├── clients/
+│   ├── macos/                 # Native SwiftUI macOS 메뉴바 앱 (Siki.app / Siki-macOS.dmg)
+│   └── android/               # Kotlin + Jetpack Compose Android 앱 (QR 페어링 + 대화 분리 UI)
 └── benchmarks/                # 실사용 녹음 기반 한국어 STT & 화자 인식 벤치마크 하네스
 ```
 

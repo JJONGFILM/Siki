@@ -124,12 +124,27 @@ private enum class SikiTab(val label: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingDeepLinkUri = mutableStateOf<String?>(null)
+    private val cameraGranted = mutableStateOf(false)
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { /* handled via UI check */ }
+    ) { results ->
+        if (results[Manifest.permission.CAMERA] == true) {
+            cameraGranted.value = true
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.dataString?.let { pendingDeepLinkUri.value = it }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        intent?.dataString?.let { pendingDeepLinkUri.value = it }
+        cameraGranted.value = hasCameraPermission()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.light(
                 AndroidColor.TRANSPARENT,
@@ -154,9 +169,15 @@ class MainActivity : ComponentActivity() {
                     apiClient = apiClient,
                     appUpdater = appUpdater,
                     enrollmentRecorder = enrollmentRecorder,
+                    incomingPairingUri = pendingDeepLinkUri.value,
+                    onConsumePairingUri = { pendingDeepLinkUri.value = null },
                     hasMicPermission = { hasMicPermission() },
+                    hasCameraPermission = cameraGranted.value || hasCameraPermission(),
                     isIgnoringBatteryOptimizations = { isIgnoringBatteryOptimizations() },
                     onRequestPermissions = { requestInitialPermissions() },
+                    onRequestCameraPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA))
+                    },
                     onRequestBatteryExemption = { requestBatteryOptimizationExemption() },
                     onLaunchInstaller = { apkFile -> appUpdater.launchInstaller(this, apkFile) },
                     onStartCapture = {
@@ -191,6 +212,10 @@ class MainActivity : ComponentActivity() {
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
 
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(PowerManager::class.java) ?: return true
         return pm.isIgnoringBatteryOptimizations(packageName)
@@ -222,9 +247,13 @@ private fun SikiMainApp(
     apiClient: SikiApiClient,
     appUpdater: AppUpdater,
     enrollmentRecorder: VoiceEnrollmentRecorder,
+    incomingPairingUri: String?,
+    onConsumePairingUri: () -> Unit,
     hasMicPermission: () -> Boolean,
+    hasCameraPermission: Boolean,
     isIgnoringBatteryOptimizations: () -> Boolean,
     onRequestPermissions: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
     onRequestBatteryExemption: () -> Unit,
     onLaunchInstaller: (File) -> Boolean,
     onStartCapture: () -> Unit,
@@ -240,7 +269,9 @@ private fun SikiMainApp(
 
     var activeTab by remember { mutableStateOf(SikiTab.RECORD) }
     var serverUrl by remember { mutableStateOf(initial.serverUrl) }
+    var lanUrl by remember { mutableStateOf(initial.lanUrl) }
     var apiKey by remember { mutableStateOf(initial.apiKey) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var vadThreshold by remember { mutableFloatStateOf(initial.vadThreshold) }
     var micDirectional by remember { mutableStateOf(initial.micDirectional) }
     var voiceEnrolled by remember { mutableStateOf(initial.selfVoiceEnrolled) }
@@ -501,13 +532,15 @@ private fun SikiMainApp(
                     isConnected = isConnected,
                     batteryExempt = batteryExempt,
                     serverUrl = serverUrl,
+                    lanUrl = lanUrl,
                     apiKey = apiKey,
                     onServerUrlChange = { serverUrl = it },
                     onApiKeyChange = { apiKey = it },
+                    onOpenQrScanner = { showQrScanner = true },
                     onSaveConnection = { url, key ->
                         serverUrl = url
                         apiKey = key
-                        configStore.saveConnection(url, key)
+                        configStore.saveConnection(url, key, lanUrl = lanUrl)
                         syncDashboard()
                         showToast("서버 연결 설정을 저장했어요.")
                     },
@@ -568,6 +601,37 @@ private fun SikiMainApp(
                 }
             }
         }
+    }
+
+    LaunchedEffect(incomingPairingUri) {
+        val raw = incomingPairingUri ?: return@LaunchedEffect
+        val parsed = parseSikiPairingUri(raw)
+        if (parsed != null) {
+            serverUrl = parsed.serverUrl
+            lanUrl = parsed.lanUrl
+            if (parsed.apiKey.isNotBlank()) apiKey = parsed.apiKey
+            configStore.saveConnection(serverUrl, apiKey, lanUrl = lanUrl)
+            syncDashboard()
+            showToast("PC Siki 서버와 바로 연결됐어요!")
+        }
+        onConsumePairingUri()
+    }
+
+    if (showQrScanner) {
+        QrPairingScannerDialog(
+            hasCameraPermission = hasCameraPermission,
+            onRequestCameraPermission = onRequestCameraPermission,
+            onPaired = { parsed ->
+                serverUrl = parsed.serverUrl
+                lanUrl = parsed.lanUrl
+                if (parsed.apiKey.isNotBlank()) apiKey = parsed.apiKey
+                configStore.saveConnection(serverUrl, apiKey, lanUrl = lanUrl)
+                showQrScanner = false
+                syncDashboard()
+                showToast("QR 코드로 PC Siki 서버에 연결됐어요!")
+            },
+            onDismiss = { showQrScanner = false },
+        )
     }
 }
 
@@ -1510,9 +1574,11 @@ private fun SettingsTab(
     isConnected: Boolean,
     batteryExempt: Boolean,
     serverUrl: String,
+    lanUrl: String,
     apiKey: String,
     onServerUrlChange: (String) -> Unit,
     onApiKeyChange: (String) -> Unit,
+    onOpenQrScanner: () -> Unit,
     onSaveConnection: (String, String) -> Unit,
     onThresholdChanged: (Float) -> Unit,
     onRequestBatteryExemption: () -> Unit,
@@ -1909,6 +1975,44 @@ private fun SettingsTab(
                     }
                 }
 
+                // Always-visible 1-tap QR pairing strip (connects to Mac Siki.app in 3 seconds)
+                Surface(
+                    onClick = onOpenQrScanner,
+                    shape = RoundedCornerShape(10.dp),
+                    color = SikiTokens.AccentSoft,
+                    border = BorderStroke(1.dp, SikiTokens.AccentHalo),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 15.dp, end = 15.dp, bottom = 8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SikiQrIcon(color = SikiTokens.Accent, size = 16.dp)
+                            Text(
+                                text = "QR 코드로 PC 연결",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SikiTokens.Accent,
+                            )
+                        }
+                        Text(
+                            text = "스캔하기 →",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SikiTokens.Accent,
+                        )
+                    }
+                }
+
                 // Compact always-visible protection status strip
                 Surface(
                     shape = RoundedCornerShape(10.dp),
@@ -1979,9 +2083,9 @@ private fun SettingsTab(
                             ) {
                                 Text("외출/5G (Tailscale)", fontSize = 12.sp, color = SikiTokens.Ink)
                             }
-                            if (ServerConfigStore.LAN_SERVER_URL != ServerConfigStore.DEFAULT_SERVER_URL) {
+                            if (lanUrl.isNotBlank() && lanUrl != serverUrl) {
                                 OutlinedButton(
-                                    onClick = { onSaveConnection(ServerConfigStore.LAN_SERVER_URL, apiKey) },
+                                    onClick = { onSaveConnection(lanUrl, apiKey) },
                                     shape = RoundedCornerShape(999.dp),
                                     border = BorderStroke(1.dp, SikiTokens.BorderStrong),
                                 ) {

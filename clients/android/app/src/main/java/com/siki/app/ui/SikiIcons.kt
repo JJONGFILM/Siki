@@ -373,3 +373,20 @@ fun SikiShieldIcon(color: Color, size: Dp = 15.dp, modifier: Modifier = Modifier
         )
     }
 }
+
+@Composable
+fun SikiQrIcon(color: Color, size: Dp = 15.dp, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val stroke = w * 0.095f
+        val box = w * 0.28f
+        val r = CornerRadius(w * 0.06f, w * 0.06f)
+        drawRoundRect(color, Offset(w * 0.14f, h * 0.14f), Size(box, box), r, style = Stroke(stroke))
+        drawRoundRect(color, Offset(w * 0.58f, h * 0.14f), Size(box, box), r, style = Stroke(stroke))
+        drawRoundRect(color, Offset(w * 0.14f, h * 0.58f), Size(box, box), r, style = Stroke(stroke))
+        drawRect(color, Offset(w * 0.58f, h * 0.58f), Size(w * 0.12f, h * 0.12f))
+        drawRect(color, Offset(w * 0.74f, h * 0.74f), Size(w * 0.12f, h * 0.12f))
+        drawRect(color, Offset(w * 0.74f, h * 0.58f), Size(w * 0.12f, h * 0.12f))
+    }
+}

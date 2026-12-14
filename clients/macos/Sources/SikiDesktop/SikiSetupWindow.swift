@@ -1,0 +1,392 @@
+import AppKit
+import SikiDesktopCore
+import SwiftUI
+
+enum SikiSetupTab: String, CaseIterable, Identifiable {
+    case pairing = "폰 연결 (QR)"
+    case speech = "음성 인식"
+    case agents = "외부 에이전트"
+
+    var id: String { rawValue }
+}
+
+struct SikiSetupWindow: View {
+    @ObservedObject var manager: SikiServerManager
+    @ObservedObject var uiState: SikiDesktopUIState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top Header
+            HStack(spacing: 10) {
+                SikiBrandBadge(size: 28)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Siki Desktop")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SikiColor.ink)
+                    Text("내 맥에서 돌아가는 개인 음성 허브")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SikiColor.inkMuted)
+                }
+                Spacer()
+                SikiStatusPill(
+                    text: manager.health.online ? "서버 실행 중" : "서버 중지됨",
+                    isPositive: manager.health.online
+                )
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            // Segmented Tab Strip
+            HStack(spacing: 4) {
+                ForEach(SikiSetupTab.allCases) { tab in
+                    let selected = tab == uiState.activeTab
+                    Button {
+                        uiState.activeTab = tab
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? SikiColor.ink : SikiColor.inkSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(selected ? SikiColor.ivory : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(SikiColor.subtle)
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(SikiColor.border, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 11))
+            .padding(.horizontal, 20)
+
+            // Tab Content
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    switch uiState.activeTab {
+                    case .pairing:
+                        pairingSection
+                    case .speech:
+                        speechSection
+                    case .agents:
+                        agentsSection
+                    }
+                }
+                .padding(20)
+            }
+
+            Divider().overlay(SikiColor.border)
+
+            // Bottom Action Bar
+            HStack(spacing: 10) {
+                if let msg = uiState.setupToast ?? (manager.statusMessage.isEmpty ? nil : manager.statusMessage) {
+                    Text(msg)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SikiColor.sage)
+                        .lineLimit(1)
+                }
+                Spacer()
+                if manager.health.online {
+                    Button("서버 중지") {
+                        Task { await manager.stopServer() }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SikiColor.inkSecondary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(SikiColor.subtle)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .disabled(manager.isBusy)
+                }
+                Button {
+                    Task { await manager.saveConfigAndRestart() }
+                } label: {
+                    Text(manager.isBusy ? "적용 중..." : "저장 및 서버 적용")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(SikiColor.ink)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(manager.isBusy)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(SikiColor.ivory)
+        }
+        .frame(minWidth: 540, idealWidth: 560, minHeight: 580, idealHeight: 620)
+        .background(SikiColor.paper)
+    }
+
+    private var pairingSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 18) {
+                QRCodeView(text: manager.pairingPayload.toURIString(), size: 172)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("폰으로 QR을 찍으면 바로 연결돼요")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(SikiColor.ink)
+                    Text("1. Android Siki 앱을 열고 설정 탭으로 가세요.\n2. 'QR 코드로 PC 연결' 버튼을 누르세요.\n3. 왼쪽 QR을 비추면 서버 주소와 보안 키가 자동으로 저장됩니다.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                        .lineSpacing(3)
+
+                    HStack(spacing: 8) {
+                        Button("페어링 링크 복사") {
+                            copy(manager.pairingPayload.toURIString(), label: "페어링 링크를 복사했어요.")
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(SikiColor.vermilion)
+                        .clipShape(Capsule())
+
+                        Button("새로 감지") {
+                            Task { await manager.refresh() }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SikiColor.ink)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(SikiColor.subtle)
+                        .clipShape(Capsule())
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("자동 감지된 접속 주소")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.ink)
+                endpointRow("집 Wi-Fi (LAN)", value: manager.endpoints.lanUrl ?? "감지 안 됨")
+                endpointRow("외출 / 5G (Tailscale)", value: manager.endpoints.tailscaleUrl ?? "Tailscale 미실행")
+                endpointRow("외부 HTTPS 도메인", value: manager.endpoints.publicUrl ?? "선택 사항 (아래 입력)")
+
+                TextField("선택: Cloudflare/도메인 주소 (예: https://siki.example.com)", text: $manager.config.publicBaseUrl)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12))
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("서버 API 보안 키")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    Button("새 키 생성") {
+                        manager.regenerateApiKey()
+                        uiState.showSetupToast("새 보안 키를 만들었어요. 저장 후 QR을 다시 스캔해 주세요.")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(SikiColor.vermilion)
+                }
+                SecureField("SIKI_API_KEY", text: $manager.config.apiKey)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+            .sikiCard()
+        }
+    }
+
+    private var speechSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("한국어 음성 인식 엔진")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(SikiColor.ink)
+
+                ForEach(SikiSttBackendOption.allCases) { option in
+                    let selected = manager.config.sttBackend == option
+                    Button {
+                        manager.config.sttBackend = option
+                    } label: {
+                        HStack(spacing: 10) {
+                            Circle()
+                                .strokeBorder(selected ? SikiColor.vermilion : SikiColor.borderStrong, lineWidth: selected ? 5 : 1.5)
+                                .frame(width: 16, height: 16)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(option.displayName)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SikiColor.ink)
+                                Text(option.subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(SikiColor.inkMuted)
+                            }
+                            Spacer()
+                        }
+                        .padding(10)
+                        .background(selected ? SikiColor.vermilionSoft : SikiColor.paper)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(selected ? SikiColor.vermilionHalo : SikiColor.border, lineWidth: 1)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if manager.config.sttBackend == .gemini {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Google AI Studio API 키 (Gemini)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        SecureField("AIza...", text: $manager.config.geminiApiKey)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    .padding(.top, 4)
+                }
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("내 목소리 구분 엄격도")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    Text(String(format: "%.2f", manager.config.speakerMatchThreshold))
+                        .font(.system(size: 13, weight: .bold, design: .monospaced))
+                        .foregroundStyle(SikiColor.vermilion)
+                }
+                Slider(value: $manager.config.speakerMatchThreshold, in: 0.35...0.55, step: 0.01)
+                    .tint(SikiColor.vermilion)
+                Text("값이 낮을수록(0.42~0.45) 남의 목소리를 더 엄격하게 걸러냅니다.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SikiColor.inkMuted)
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("맥 로그인 시 Siki 서버 자동 시작", isOn: $manager.config.launchAtLogin)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(SikiColor.ink)
+                TextField("Siki 서버 경로", text: $manager.config.serverRepoPath)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11.5, design: .monospaced))
+            }
+            .sikiCard()
+        }
+    }
+
+    private var agentsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("MCP 커넥터 주소 (Claude Duet · Dot · Grok Bot · 피클)")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.ink)
+                Text("Claude Duet 커스텀 커넥터 설정에 아래 주소를 그대로 붙여넣으세요.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SikiColor.inkMuted)
+                HStack(spacing: 8) {
+                    Text(manager.mcpUrl)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(SikiColor.ink)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SikiColor.paper)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    Button("복사") {
+                        copy(manager.mcpUrl, label: "MCP 주소를 복사했어요.")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(SikiColor.ink)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Claude Duet 실시간 자동 전달 (macOS)")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    Toggle("", isOn: $manager.config.duetBridgeEnabled)
+                        .labelsHidden()
+                }
+                Text("녹음 중 조사·여행·예약 언급이 감지되면 Claude Duet 채널에 바로 메시지를 넣어 선제 조사합니다.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(SikiColor.inkMuted)
+
+                HStack {
+                    Text("주제별 채널 라우팅")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                    TextField("travel=여행,work=업무,shopping=쇼핑,life=일상", text: $manager.config.duetChannelRoutes)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5))
+                }
+
+                HStack {
+                    SikiStatusPill(
+                        text: manager.health.duetBridgeTrusted ? "손쉬운 사용 권한 허용됨" : "손쉬운 사용 권한 확인 필요",
+                        isPositive: manager.health.duetBridgeTrusted
+                    )
+                    Spacer()
+                    Button("시스템 설정 열기") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.slate)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SikiColor.slateBg)
+                    .clipShape(Capsule())
+                }
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("분석 모드")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.ink)
+                Picker("분석 모드", selection: $manager.config.analysisMode) {
+                    ForEach(SikiAnalysisModeOption.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .labelsHidden()
+            }
+            .sikiCard()
+        }
+    }
+
+    private func endpointRow(_ title: String, value: String) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(SikiColor.inkSecondary)
+            Spacer()
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(SikiColor.ink)
+        }
+    }
+
+    private func copy(_ text: String, label: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        uiState.showSetupToast(label)
+    }
+}

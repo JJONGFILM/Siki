@@ -16,8 +16,8 @@ android {
         applicationId = "com.siki.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "0.5.4"
+        versionCode = 20
+        versionName = "0.6.0"
 
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServerUrl\"")
         buildConfigField("String", "LAN_SERVER_URL", "\"$defaultLanUrl\"")
@@ -69,6 +69,11 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+    implementation("androidx.camera:camera-core:1.4.1")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
+    implementation("com.google.zxing:core:3.5.3")
 
     // Optional: drop sherpa-onnx AAR into app/libs/ to enable Silero VAD ONNX model
     implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))

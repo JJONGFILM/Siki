@@ -5,6 +5,7 @@ import com.siki.app.BuildConfig
 
 data class ServerConfig(
     val serverUrl: String,
+    val lanUrl: String,
     val apiKey: String,
     val vadThreshold: Float,
     val selfVoiceEnrolled: Boolean,
@@ -16,10 +17,11 @@ class ServerConfigStore(context: Context) {
 
     fun load(): ServerConfig {
         val rawThreshold = prefs.getFloat(KEY_VAD_THRESHOLD, DEFAULT_VAD_THRESHOLD)
-        // Auto-migrate legacy v0.1.1 RMS threshold (<0.15) to Silero AI speech probability (0.45)
+        // Auto-migrate legacy v0.1.1 RMS threshold (<0.15) to Silero AI speech probability (0.35)
         val migratedThreshold = if (rawThreshold < 0.15f) DEFAULT_VAD_THRESHOLD else rawThreshold
         return ServerConfig(
             serverUrl = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL,
+            lanUrl = prefs.getString(KEY_LAN_URL, LAN_SERVER_URL) ?: LAN_SERVER_URL,
             apiKey = prefs.getString(KEY_API_KEY, DEFAULT_API_KEY) ?: DEFAULT_API_KEY,
             vadThreshold = migratedThreshold.coerceIn(0.15f, 0.90f),
             selfVoiceEnrolled = prefs.getBoolean(KEY_VOICE_ENROLLED, false),
@@ -27,11 +29,14 @@ class ServerConfigStore(context: Context) {
         )
     }
 
-    fun saveConnection(serverUrl: String, apiKey: String) {
-        prefs.edit()
+    fun saveConnection(serverUrl: String, apiKey: String, lanUrl: String? = null) {
+        val editor = prefs.edit()
             .putString(KEY_SERVER_URL, serverUrl.trim().trimEnd('/'))
             .putString(KEY_API_KEY, apiKey.trim())
-            .apply()
+        if (!lanUrl.isNullOrBlank()) {
+            editor.putString(KEY_LAN_URL, lanUrl.trim().trimEnd('/'))
+        }
+        editor.apply()
     }
 
     fun setVoiceEnrolled(enrolled: Boolean) {
@@ -48,6 +53,7 @@ class ServerConfigStore(context: Context) {
 
     companion object {
         private const val KEY_SERVER_URL = "server_url"
+        private const val KEY_LAN_URL = "lan_url"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_VAD_THRESHOLD = "vad_threshold"
         private const val KEY_VOICE_ENROLLED = "voice_enrolled"

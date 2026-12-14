@@ -51,6 +51,11 @@ clients/android/.idea/
 *.apk
 *.aab
 
+# macOS / SwiftPM
+clients/macos/.build/
+clients/macos/.swiftpm/
+*.dmg
+
 # OS / Editor
 .DS_Store
 Thumbs.db
