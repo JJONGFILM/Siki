@@ -72,7 +72,8 @@ Siki/
 ├── server/                    # Python (FastAPI) 코어 서버 + STT + 화자 인식 + 내장 MCP 서버
 ├── clients/
 │   ├── macos/                 # Native SwiftUI macOS 메뉴바 앱 (Siki.app / Siki-macOS.dmg)
-│   └── android/               # Kotlin + Jetpack Compose Android 앱 (QR 페어링 + 대화 분리 UI)
+│   ├── android/               # Kotlin + Jetpack Compose Android 앱 (QR 페어링 + 대화 분리 UI)
+│   └── ios/                   # Native SwiftUI iOS 앱 (Siki.xcodeproj + SikiCore + QR 페어링)
 └── benchmarks/                # 실사용 녹음 기반 한국어 STT & 화자 인식 벤치마크 하네스
 ```
 

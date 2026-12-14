@@ -51,9 +51,13 @@ clients/android/.idea/
 *.apk
 *.aab
 
-# macOS / SwiftPM
+# macOS / iOS / SwiftPM
 clients/macos/.build/
 clients/macos/.swiftpm/
+clients/ios/SikiCore/.build/
+clients/ios/SikiCore/.swiftpm/
+**/xcuserdata/
+DerivedData/
 *.dmg
 
 # OS / Editor
