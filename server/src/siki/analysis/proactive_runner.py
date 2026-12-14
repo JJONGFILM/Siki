@@ -8,6 +8,7 @@ import logging
 
 from siki.config import SikiSettings
 from siki.domain.models import ActionTier, AgentHandoffEnvelope, DeliveryStatus
+from siki.memory.palace import MemoryPalaceEngine
 from siki.storage.database import SikiDatabase
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,15 @@ class ProactivePrepRunner:
     - Only permits read-only tools (`WebSearch,WebFetch`). Never commits real-world actions.
     """
 
-    def __init__(self, settings: SikiSettings, db: SikiDatabase) -> None:
+    def __init__(
+        self,
+        settings: SikiSettings,
+        db: SikiDatabase,
+        memory_palace: MemoryPalaceEngine | None = None,
+    ) -> None:
         self.settings = settings
         self.db = db
+        self.memory_palace = memory_palace
 
     async def run_for_handoff(self, handoff_id: str) -> AgentHandoffEnvelope | None:
         handoff = self.db.get_handoff(handoff_id)
@@ -70,11 +77,14 @@ class ProactivePrepRunner:
                     status=DeliveryStatus.READY,
                     result_summary=briefing,
                 )
-            return self.db.report_handoff_result(
+            updated = self.db.report_handoff_result(
                 handoff_id,
                 status=DeliveryStatus.COMPLETED,
                 result_summary=briefing,
             )
+            if updated is not None and self.memory_palace is not None:
+                self.memory_palace.record_prep_result_to_palace(updated, briefing)
+            return updated
         except Exception as exc:
             logger.warning("Proactive prep failed for %s: %s", handoff_id, exc)
             return self.db.report_handoff_result(

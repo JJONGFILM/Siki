@@ -79,7 +79,18 @@ WEB_UI_HTML = """<!doctype html>
   </div>
 
   <div class="card">
-    <h2>4. 최근 전사 교정(튜닝) & 3단계 Handoff 승인함</h2>
+    <h2>4. 🏛 나의 기억 궁전 (주제별 정리) & 대화 묶음</h2>
+    <div class="muted">조각난 발화를 주제별 대화(Episode)로 묶고, 주제 방(Memory Room)에 결정사항·취향·조사 결과를 누적합니다.</div>
+    <div class="row">
+      <input id="palaceQuery" type="text" style="flex:1; min-width:200px;" placeholder="기억 궁전 검색 (예: 도쿄, 예산, 숙소)..." />
+      <button class="secondary" onclick="refreshAll()">🔎 검색</button>
+      <button onclick="flushEpisodesNow()">✨ 열린 대화 지금 정리하기</button>
+    </div>
+    <div id="palaceBox" class="status">불러오는 중...</div>
+  </div>
+
+  <div class="card">
+    <h2>5. 최근 전사 교정(튜닝) & 3단계 Handoff 승인함</h2>
     <div id="resultsBox" class="muted">아직 기록이 없습니다.</div>
   </div>
 
@@ -347,6 +358,15 @@ async function decide(handoffId, approve) {
   await refreshAll();
 }
 
+async function flushEpisodesNow() {
+  await fetch("/v1/episodes/flush", {
+    method: "POST",
+    headers: { ...headers(), "Content-Type": "application/json" },
+    body: JSON.stringify({ force: true }),
+  });
+  await refreshAll();
+}
+
 async function refreshAll() {
   const hResp = await fetch("/health");
   const h = await hResp.json();
@@ -354,19 +374,59 @@ async function refreshAll() {
     `<span class="badge ${h.self_voice_enrolled ? "ok" : "warn"}">${h.self_voice_enrolled ? "내 목소리 등록됨" : "목소리 미등록"}</span>` +
     `STT: <b>${h.stt_backend}</b> · 분석 모드: <b>${h.analysis_mode}</b> · 원본 보관: <b>${h.audio_retention_days}일</b>`;
 
-  const [mResp, tResp, hoResp] = await Promise.all([
+  const pq = (document.getElementById("palaceQuery")?.value || "").trim();
+  const roomsUrl = pq
+    ? `/v1/memory/palace/rooms?limit=20&query=${encodeURIComponent(pq)}`
+    : "/v1/memory/palace/rooms?limit=20";
+
+  const [mResp, tResp, hoResp, rResp, epResp] = await Promise.all([
     fetch("/v1/memory/speech?limit=30", { headers: headers() }),
     fetch("/v1/transcripts?limit=10", { headers: headers() }),
     fetch("/v1/handoffs?limit=20", { headers: headers() }),
+    fetch(roomsUrl, { headers: headers() }),
+    fetch("/v1/episodes?limit=10&include_open=true", { headers: headers() }),
   ]);
   if (!mResp.ok || !tResp.ok || !hoResp.ok) {
     document.getElementById("memoryBox").textContent = "API 키를 확인해 주세요.";
+    document.getElementById("palaceBox").textContent = "API 키를 확인해 주세요.";
     document.getElementById("resultsBox").textContent = "API 키를 확인해 주세요.";
     return;
   }
   const mData = await mResp.json();
   const tData = await tResp.json();
   const hoData = await hoResp.json();
+  const rData = rResp.ok ? await rResp.json() : { items: [] };
+  const epData = epResp.ok ? await epResp.json() : { items: [] };
+
+  let palaceHtml = "";
+  if (rData.items.length) {
+    palaceHtml += "<b>주제 방 (" + rData.items.length + "개)</b>";
+    for (const row of rData.items) {
+      const rm = row.room;
+      const facts = (row.active_facts || []).map(f => `<div class="muted">• [${escapeHtml(f.kind)}] ${escapeHtml(f.content)}</div>`).join("");
+      palaceHtml += `<div class="item">
+        <span class="badge tier2">${escapeHtml(rm.domain)}</span>
+        <b>${escapeHtml(rm.title)}</b>
+        <span class="muted">· 대화 ${rm.episode_count}건</span>
+        <div style="margin-top:4px">${escapeHtml(rm.living_summary)}</div>
+        ${facts}
+      </div>`;
+    }
+  }
+  if (epData.items.length) {
+    palaceHtml += "<div style='margin-top:12px'><b>최근 대화 묶음 (Episodes)</b></div>";
+    for (const row of epData.items) {
+      const ep = row.episode;
+      const badgeCls = ep.status === "open" ? "warn" : "ok";
+      palaceHtml += `<div class="item">
+        <span class="badge ${badgeCls}">${escapeHtml(ep.status)}</span>
+        <b>${escapeHtml(ep.title || "(진행 중인 대화)")}</b>
+        <span class="muted">· 조각 ${ep.transcript_ids.length}개${ep.continuity_action ? " · " + escapeHtml(ep.continuity_action) : ""}</span>
+        <div class="muted">${escapeHtml(ep.summary || ep.combined_text.slice(0, 140))}</div>
+      </div>`;
+    }
+  }
+  document.getElementById("palaceBox").innerHTML = palaceHtml || "<span class='muted'>아직 정리된 기억 궁전 주제가 없습니다.</span>";
 
   let memHtml = `누적 교정: <b>${mData.total_corrections}회</b> · 벤치마크 정답지: <b>${mData.ground_truth_samples}건</b> · 내 목소리 누적: <b>${mData.self_voice_seconds}초</b>`;
   if (mData.terms.length) {

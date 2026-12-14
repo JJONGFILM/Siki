@@ -16,6 +16,7 @@ from siki.domain.models import (
     AudioChunk,
     ChunkStatus,
     DeviceType,
+    EpisodeStatus,
     TranscriptCorrection,
     VoiceProfile,
     utc_now,
@@ -50,6 +51,22 @@ class CalibrateTranscriptRequest(BaseModel):
     is_self_confirmed: bool | None = None
 
 
+class UpdateMemoryRoomRequest(BaseModel):
+    title: str | None = None
+    domain: str | None = None
+    living_summary: str | None = None
+    keywords: list[str] | None = None
+
+
+class FlushEpisodesRequest(BaseModel):
+    force: bool = True
+
+
+class EvaluateUtteranceRequest(BaseModel):
+    text: str
+    recent_utterances: list[str] = Field(default_factory=list)
+
+
 @router.get("/", response_class=HTMLResponse)
 async def web_console() -> HTMLResponse:
     return HTMLResponse(content=WEB_UI_HTML)
@@ -60,11 +77,15 @@ async def health(request: Request) -> dict[str, object]:
     settings = request.app.state.settings
     profiles = request.app.state.db.list_voice_profiles()
     duet_bridge = getattr(request.app.state, "duet_bridge", None)
+    decision_gate = getattr(request.app.state, "decision_gate", None)
     return {
         "status": "ok",
         "version": "0.1.0",
         "stt_backend": settings.stt_backend,
         "analysis_mode": settings.analysis_mode,
+        "decision_backend": decision_gate.name if decision_gate else settings.decision_backend,
+        "fast_lane_enabled": settings.fast_lane_enabled,
+        "memory_palace_enabled": settings.memory_palace_enabled,
         "audio_retention_days": settings.audio_retention_days,
         "self_voice_enrolled": any(p.is_self for p in profiles),
         "duet_bridge_enabled": bool(duet_bridge and duet_bridge.enabled),
@@ -637,4 +658,205 @@ async def retranscribe_with_memory(request: Request, transcript_id: str) -> dict
     return {
         "active_memory_terms": [t.term for t in db.list_speech_memory_terms(limit=25)],
         "transcript": new_tr.model_dump(mode="json"),
+    }
+
+
+# ------------------------------------------------------------------
+# Conversation Episodes & Memory Palace API
+# ------------------------------------------------------------------
+
+
+@router.get("/v1/episodes", dependencies=[Depends(require_api_key)])
+async def list_episodes_route(
+    request: Request,
+    limit: int = 25,
+    include_open: bool = True,
+    include_merged: bool = False,
+    room_id: str | None = None,
+    query: str | None = None,
+) -> dict[str, object]:
+    """List topic-assembled conversation episodes instead of fragmented raw chunks."""
+    db = request.app.state.db
+    status_filter = None if include_open else EpisodeStatus.FINALIZED
+    episodes = db.list_episodes(
+        limit=max(1, min(limit, 100)),
+        status=status_filter,
+        room_id=room_id,
+        include_merged=include_merged,
+        query=query,
+    )
+    items = []
+    for ep in episodes:
+        room = db.get_memory_room(ep.room_id) if ep.room_id else None
+        items.append(
+            {
+                "episode": ep.model_dump(mode="json"),
+                "room": room.model_dump(mode="json") if room else None,
+            }
+        )
+    return {"items": items}
+
+
+@router.get("/v1/episodes/{episode_id}", dependencies=[Depends(require_api_key)])
+async def get_episode_detail(request: Request, episode_id: str) -> dict[str, object]:
+    db = request.app.state.db
+    ep = db.get_episode(episode_id)
+    if not ep:
+        raise HTTPException(status_code=404, detail="Episode not found")
+    room = db.get_memory_room(ep.room_id) if ep.room_id else None
+    transcripts = db.get_transcripts_by_ids(ep.transcript_ids)
+    facts = db.list_memory_facts(episode_id=ep.episode_id, include_superseded=True, limit=50)
+    return {
+        "episode": ep.model_dump(mode="json"),
+        "room": room.model_dump(mode="json") if room else None,
+        "transcripts": [t.model_dump(mode="json") for t in transcripts],
+        "facts": [f.model_dump(mode="json") for f in facts],
+    }
+
+
+@router.post("/v1/episodes/flush", dependencies=[Depends(require_api_key)])
+async def flush_open_episodes_route(
+    request: Request,
+    body: FlushEpisodesRequest | None = None,
+) -> dict[str, object]:
+    """Finalize open episodes right away (useful after ending a conversation or in tests)."""
+    force = body.force if body is not None else True
+    results = await request.app.state.processor.flush_episodes(force=force)
+    return {
+        "finalized_count": len(results),
+        "items": [
+            {
+                "episode": r.episode.model_dump(mode="json"),
+                "room": r.room.model_dump(mode="json"),
+                "continuity_action": r.continuity_action.value,
+                "handoff_count": len(r.handoffs),
+                "fact_count": len(r.new_facts),
+            }
+            for r in results
+        ],
+    }
+
+
+@router.post(
+    "/v1/episodes/{source_episode_id}/merge/{target_episode_id}",
+    dependencies=[Depends(require_api_key)],
+)
+async def merge_episodes_route(
+    request: Request,
+    source_episode_id: str,
+    target_episode_id: str,
+) -> dict[str, object]:
+    """Manually merge two episodes into one unified topic episode and refresh Memory Palace."""
+    res = await request.app.state.memory_palace.merge_episodes(source_episode_id, target_episode_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="One or both episodes not found")
+    return {
+        "episode": res.episode.model_dump(mode="json"),
+        "room": res.room.model_dump(mode="json"),
+        "fact_count": len(res.new_facts),
+    }
+
+
+@router.get("/v1/memory/palace/rooms", dependencies=[Depends(require_api_key)])
+async def list_memory_palace_rooms(
+    request: Request,
+    limit: int = 30,
+    domain: str | None = None,
+    query: str | None = None,
+) -> dict[str, object]:
+    """List living topic rooms in the user's Memory Palace."""
+    db = request.app.state.db
+    rooms = db.list_memory_rooms(limit=max(1, min(limit, 100)), domain=domain, query=query)
+    items = []
+    for room in rooms:
+        facts = db.list_memory_facts(room_id=room.room_id, include_superseded=False, limit=6)
+        items.append(
+            {
+                "room": room.model_dump(mode="json"),
+                "active_facts": [f.model_dump(mode="json") for f in facts],
+            }
+        )
+    return {"items": items}
+
+
+@router.get("/v1/memory/palace/rooms/{room_id}", dependencies=[Depends(require_api_key)])
+async def get_memory_palace_room_detail(
+    request: Request,
+    room_id: str,
+    include_superseded: bool = False,
+) -> dict[str, object]:
+    db = request.app.state.db
+    room = db.get_memory_room(room_id)
+    if not room:
+        raise HTTPException(status_code=404, detail="Memory room not found")
+    facts = db.list_memory_facts(room_id=room_id, include_superseded=include_superseded, limit=100)
+    episodes = db.list_episodes(room_id=room_id, status=EpisodeStatus.FINALIZED, limit=30)
+    return {
+        "room": room.model_dump(mode="json"),
+        "facts": [f.model_dump(mode="json") for f in facts],
+        "episodes": [e.model_dump(mode="json") for e in episodes],
+    }
+
+
+@router.patch("/v1/memory/palace/rooms/{room_id}", dependencies=[Depends(require_api_key)])
+async def update_memory_palace_room(
+    request: Request,
+    room_id: str,
+    body: UpdateMemoryRoomRequest,
+) -> dict[str, object]:
+    updated = request.app.state.db.update_memory_room_fields(
+        room_id,
+        title=body.title,
+        domain=body.domain,
+        living_summary=body.living_summary,
+        keywords=body.keywords,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Memory room not found")
+    return updated.model_dump(mode="json")
+
+
+@router.post(
+    "/v1/memory/palace/rooms/{source_room_id}/merge/{target_room_id}",
+    dependencies=[Depends(require_api_key)],
+)
+async def merge_memory_palace_rooms(
+    request: Request,
+    source_room_id: str,
+    target_room_id: str,
+) -> dict[str, object]:
+    merged = request.app.state.db.merge_memory_rooms(source_room_id, target_room_id)
+    if not merged:
+        raise HTTPException(status_code=404, detail="One or both memory rooms not found")
+    return merged.model_dump(mode="json")
+
+
+@router.get("/v1/memory/palace/search", dependencies=[Depends(require_api_key)])
+async def search_memory_palace_route(
+    request: Request,
+    query: str,
+    limit: int = 10,
+) -> dict[str, object]:
+    return request.app.state.db.search_memory_palace(query, limit=max(1, min(limit, 50)))
+
+
+@router.delete("/v1/memory/palace/facts/{fact_id}", dependencies=[Depends(require_api_key)])
+async def delete_memory_fact_route(request: Request, fact_id: str) -> dict[str, object]:
+    deleted = request.app.state.db.delete_memory_fact(fact_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Memory fact not found")
+    return {"deleted": True, "fact_id": fact_id}
+
+
+@router.post("/v1/decision/evaluate", dependencies=[Depends(require_api_key)])
+async def evaluate_utterance_decision(
+    request: Request,
+    body: EvaluateUtteranceRequest,
+) -> dict[str, object]:
+    """Run the active DecisionGate (Jev or Default) on a sample Korean utterance for live tuning."""
+    gate = request.app.state.decision_gate
+    decision = await gate.assess_utterance(body.text, body.recent_utterances)
+    return {
+        "backend": gate.name,
+        "decision": decision.model_dump(mode="json"),
     }

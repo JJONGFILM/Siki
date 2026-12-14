@@ -176,23 +176,85 @@ class ClaudeDuetMacBridge:
         excerpt = handoff.source_excerpt.strip().replace("\n", " ")
         instruction = handoff.instruction.strip()
 
+        mem_ctx = handoff.structured_payload.get("memory_context")
+        ctx_lines: list[str] = []
+        is_continuation = False
+        if isinstance(mem_ctx, dict):
+            room_title = str(mem_ctx.get("room_title") or "").strip()
+            ep_summary = str(mem_ctx.get("episode_summary") or "").strip()
+            living_summary = str(mem_ctx.get("living_summary") or "").strip()
+            active_facts = [str(f).strip() for f in mem_ctx.get("active_facts", []) if str(f).strip()]
+            prior_prep = [str(p).strip() for p in mem_ctx.get("prior_prep_results", []) if str(p).strip()]
+            is_continuation = str(mem_ctx.get("continuity_action") or "").lower() == "continue"
+
+            if room_title:
+                cont_badge = " · 직전 대화 이어짐" if is_continuation else ""
+                ctx_lines.append(f"• 기억 궁전 주제: [{room_title}]{cont_badge}")
+            if ep_summary:
+                ctx_lines.append(f"• 이번 대화 정리: {ep_summary}")
+            if active_facts:
+                ctx_lines.append("• 기존 기억 맥락: " + " | ".join(active_facts[:4]))
+            elif living_summary and living_summary != ep_summary:
+                ctx_lines.append(f"• 기존 기억 맥락: {living_summary}")
+            if prior_prep:
+                ctx_lines.append("• 이전 조사 이력: " + " | ".join(prior_prep[:2]))
+
+        context_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
+        continuity_guidance = (
+            "방금 전 대화와 이어지는 주제야. "
+            "위 기억 궁전 맥락과 이전 조사 이력을 반영해서 조건을 업데이트해 줘."
+            if is_continuation
+            else "이전 대화와 무관한 새 주제라면 앞 맥락은 무시하고 이 요청만 독립적으로 조사해 줘."
+        )
+        commit_guidance = (
+            continuity_guidance
+            if is_continuation
+            else "이전 대화와 무관한 새 건이라면 앞 맥락은 무시하고 이 요청만 독립적으로 처리해 줘."
+        )
+
         if handoff.action_tier == ActionTier.COMMIT_ACTION:
             return (
                 f"[Siki 실시간 전달 · ✅ 사용자 승인 완료] (ID: {handoff.handoff_id})\n"
                 f"사용자가 Android 앱에서 원탭 승인한 실행 건이야.\n"
+                f"{context_block}"
                 f"• 요청: {instruction}\n"
                 f"• 발화 원문: \"{excerpt}\"\n\n"
-                f"이전 대화와 무관한 새 건이라면 앞 맥락은 무시하고 이 요청만 독립적으로 처리해 줘.\n"
+                f"{commit_guidance}\n"
                 f"Siki MCP `claim_approved_handoff(handoff_id=\"{handoff.handoff_id}\")`로 수령한 뒤 "
                 f"처리하거나 필요한 다음 안내를 여기 {channel_tag}에 바로 답해 줘."
+            )
+
+        if handoff.action_tier == ActionTier.PROACTIVE_PREP and (
+            handoff.structured_payload.get("fast_lane") is True
+        ):
+            recent_ctx = [
+                str(line).strip()
+                for line in handoff.structured_payload.get("recent_context", [])
+                if str(line).strip()
+            ]
+            recent_block = (
+                "• 직전 대화 맥락: " + " / ".join(recent_ctx[-3:]) + "\n"
+                if recent_ctx
+                else ""
+            )
+            return (
+                f"[Siki 즉답 요청 · ⚡ Fast Lane] (ID: {handoff.handoff_id})\n"
+                f"대화 중에 방금 궁금해한 내용이 잡혔어.\n"
+                f"{recent_block}"
+                f"• 방금 발화: \"{excerpt}\"\n"
+                f"• 요청: {instruction}\n\n"
+                f"예약·결제·발송 같은 실세계 실행은 절대 하지 말고, 핵심 답변만 2~4줄로 빠르게 "
+                f"여기 {channel_tag}에 바로 알려 줘. 정리가 끝나면 Siki MCP "
+                f"`report_prep_result(handoff_id=\"{handoff.handoff_id}\", result_summary=...)`로 저장해 줘."
             )
 
         return (
             f"[Siki 실시간 전달 · {topic_label}] (ID: {handoff.handoff_id})\n"
             f"방금 녹음에서 먼저 조사해 두면 좋을 내용이 잡혔어.\n"
+            f"{context_block}"
             f"• 요청: {instruction}\n"
             f"• 발화 원문: \"{excerpt}\"\n\n"
-            f"이전 대화와 무관한 새 주제라면 앞 맥락은 무시하고 이 요청만 독립적으로 조사해 줘.\n"
+            f"{continuity_guidance}\n"
             f"예약·결제·발송 같은 실세계 실행은 절대 하지 말고, 바로 조사해서 핵심 후보/정리를 "
             f"여기 {channel_tag}에 먼저 알려 줘. 정리가 끝나면 Siki MCP "
             f"`report_prep_result(handoff_id=\"{handoff.handoff_id}\", result_summary=...)`로도 저장해 줘."

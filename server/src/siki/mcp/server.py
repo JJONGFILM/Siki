@@ -12,6 +12,10 @@ from siki.domain.models import (
     ActionTier,
     ApprovalState,
     DeliveryStatus,
+    EpisodeStatus,
+    MemoryFact,
+    MemoryFactKind,
+    MemoryFactStatus,
     TargetAgent,
 )
 from siki.storage.database import SikiDatabase
@@ -22,10 +26,13 @@ def create_mcp_server(db: SikiDatabase) -> MCPServer:
     mcp = MCPServer(
         name="siki",
         instructions=(
-            "Siki is the user's Korean ambient voice intelligence hub. "
-            "Use `get_recent_transcripts` or `search_voice_memory` to read voice context. "
+            "Siki is the user's Korean ambient voice intelligence hub and personal Memory Palace. "
+            "Prefer `list_memory_rooms`, `get_memory_room`, `search_memory_palace`, and `list_episodes` "
+            "to read topic-organized knowledge and full conversations instead of fragmented chunks. "
+            "You can also use `get_recent_transcripts` or `search_voice_memory` for raw utterances. "
             "Tier 2 (`proactive_prep`) items have `execution_allowed=false`: research, draft, "
             "and proactively propose ideas ONLY — never commit bookings, payments, or external sends. "
+            "When you finish Tier 2 prep, call `report_prep_result` so findings are saved to the palace. "
             "Tier 3 (`commit_action`) items may ONLY be executed after the user approves them via "
             "Android notification and you claim them with `claim_approved_handoff`."
         ),
@@ -102,7 +109,9 @@ def create_mcp_server(db: SikiDatabase) -> MCPServer:
         handoff_id: str,
         result_summary: str,
     ) -> dict[str, Any]:
-        """Report proactive research/draft results prepared for the user."""
+        """Report proactive research/draft results prepared for the user and archive into Memory Palace."""
+        import uuid
+
         updated = db.report_handoff_result(
             handoff_id,
             status=DeliveryStatus.COMPLETED,
@@ -110,6 +119,31 @@ def create_mcp_server(db: SikiDatabase) -> MCPServer:
         )
         if not updated:
             return {"error": f"Handoff {handoff_id} not found"}
+        mem_ctx = updated.structured_payload.get("memory_context")
+        room_id = (
+            mem_ctx.get("room_id")
+            if isinstance(mem_ctx, dict)
+            else updated.structured_payload.get("room_id")
+        )
+        episode_id = (
+            mem_ctx.get("episode_id")
+            if isinstance(mem_ctx, dict)
+            else updated.structured_payload.get("episode_id")
+        )
+        if isinstance(room_id, str) and db.get_memory_room(room_id) and result_summary.strip():
+            db.save_memory_fact(
+                MemoryFact(
+                    fact_id=f"mf_{uuid.uuid4().hex[:12]}",
+                    room_id=room_id,
+                    episode_id=episode_id if isinstance(episode_id, str) else None,
+                    kind=MemoryFactKind.PREP_RESULT,
+                    status=MemoryFactStatus.ACTIVE,
+                    content=result_summary.strip()[:600],
+                    fact_key="",
+                    source_excerpt=updated.instruction[:160],
+                )
+            )
+            db.update_memory_room_fields(room_id)
         return updated.model_dump(mode="json")
 
     @mcp.tool()
@@ -182,6 +216,78 @@ def create_mcp_server(db: SikiDatabase) -> MCPServer:
         """List personalized Korean terms & confusion pairs learned from the user's Week-1 calibration."""
         terms = db.list_speech_memory_terms(limit=max(1, min(limit, 100)))
         return [t.model_dump(mode="json") for t in terms]
+
+    @mcp.tool()
+    def list_memory_rooms(
+        limit: int = 20,
+        domain: str | None = None,
+        query: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List topic rooms in the user's Memory Palace (e.g., Tokyo travel, work projects, preferences)."""
+        rooms = db.list_memory_rooms(
+            limit=max(1, min(limit, 100)),
+            domain=domain,
+            query=query,
+        )
+        return [r.model_dump(mode="json") for r in rooms]
+
+    @mcp.tool()
+    def get_memory_room(
+        room_id: str,
+        include_superseded: bool = False,
+    ) -> dict[str, Any]:
+        """Read a full Memory Palace room: living summary, active facts, prep results, and episodes."""
+        room = db.get_memory_room(room_id)
+        if not room:
+            return {"error": f"Memory room {room_id} not found"}
+        facts = db.list_memory_facts(
+            room_id=room_id,
+            include_superseded=include_superseded,
+            limit=100,
+        )
+        episodes = db.list_episodes(
+            room_id=room_id,
+            status=EpisodeStatus.FINALIZED,
+            limit=20,
+        )
+        return {
+            "room": room.model_dump(mode="json"),
+            "facts": [f.model_dump(mode="json") for f in facts],
+            "episodes": [
+                {
+                    "episode_id": ep.episode_id,
+                    "title": ep.title,
+                    "summary": ep.summary,
+                    "started_at": ep.started_at.isoformat(),
+                    "ended_at": ep.ended_at.isoformat(),
+                    "transcript_count": len(ep.transcript_ids),
+                }
+                for ep in episodes
+            ],
+        }
+
+    @mcp.tool()
+    def search_memory_palace(
+        query: str,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Search across Memory Palace rooms, active facts/decisions, and grouped conversation episodes."""
+        return db.search_memory_palace(query, limit=max(1, min(limit, 50)))
+
+    @mcp.tool()
+    def list_episodes(
+        limit: int = 15,
+        include_open: bool = False,
+        room_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List topic-grouped conversation episodes (instead of fragmented VAD chunks)."""
+        status_filter = None if include_open else EpisodeStatus.FINALIZED
+        episodes = db.list_episodes(
+            limit=max(1, min(limit, 50)),
+            status=status_filter,
+            room_id=room_id,
+        )
+        return [ep.model_dump(mode="json") for ep in episodes]
 
     return mcp
 

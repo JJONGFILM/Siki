@@ -77,6 +77,32 @@ class TargetAgent(StrEnum):
     ANY = "any"
 
 
+class EpisodeStatus(StrEnum):
+    OPEN = "open"
+    FINALIZED = "finalized"
+    MERGED = "merged"
+
+
+class ContinuityAction(StrEnum):
+    CONTINUE = "continue"
+    NEW = "new"
+    SPLIT = "split"
+
+
+class MemoryFactKind(StrEnum):
+    FACT = "fact"
+    DECISION = "decision"
+    PREFERENCE = "preference"
+    OPEN_QUESTION = "open_question"
+    PREP_RESULT = "prep_result"
+
+
+class MemoryFactStatus(StrEnum):
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    RESOLVED = "resolved"
+
+
 class AudioChunk(BaseModel):
     chunk_id: str
     client_chunk_id: str | None = None
@@ -195,3 +221,59 @@ class TranscriptCorrection(BaseModel):
     diff_pairs: list[dict[str, str]] = Field(default_factory=list)
     is_self_confirmed: bool | None = None
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class ConversationEpisode(BaseModel):
+    """A cohesive topic-bounded conversation assembled from one or more VAD transcripts."""
+
+    episode_id: str
+    session_id: str
+    status: EpisodeStatus = EpisodeStatus.OPEN
+    title: str = ""
+    topic_bucket: str = "general"
+    room_id: str | None = None
+    continuity_action: ContinuityAction | None = None
+    merged_into_episode_id: str | None = None
+    transcript_ids: list[str] = Field(default_factory=list)
+    combined_text: str = ""
+    summary: str = ""
+    entities: list[str] = Field(default_factory=list)
+    schedule_items: list[ScheduleItem] = Field(default_factory=list)
+    task_items: list[TaskItem] = Field(default_factory=list)
+    has_self_speech: bool = False
+    started_at: datetime = Field(default_factory=utc_now)
+    ended_at: datetime = Field(default_factory=utc_now)
+    finalized_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class MemoryRoom(BaseModel):
+    """A living topic room in the user's Memory Palace accumulating structured knowledge over time."""
+
+    room_id: str
+    slug: str
+    title: str
+    domain: str = "general"
+    living_summary: str = ""
+    keywords: list[str] = Field(default_factory=list)
+    episode_count: int = 0
+    last_episode_id: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class MemoryFact(BaseModel):
+    """An atomic fact, decision, preference, open question, or prep result linked to a MemoryRoom."""
+
+    fact_id: str
+    room_id: str
+    episode_id: str | None = None
+    kind: MemoryFactKind = MemoryFactKind.FACT
+    status: MemoryFactStatus = MemoryFactStatus.ACTIVE
+    content: str
+    fact_key: str = ""
+    superseded_by: str | None = None
+    source_excerpt: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
