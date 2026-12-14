@@ -1,0 +1,92 @@
+name: Siki checks
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: siki-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      server: ${{ steps.paths.outputs.server }}
+      android: ${{ steps.paths.outputs.android }}
+      macos: ${{ steps.paths.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check scripts and published entry points
+        run: |
+          for file in scripts/*.sh; do bash -n "$file"; done
+          for file in scripts/{build-duet-bridge,build-macos-app,publish-android}.sh; do test -x "$file"; done
+      - id: paths
+        shell: bash
+        run: git diff --name-only --no-renames -z HEAD^1 HEAD | bash scripts/check-targets.sh >> "$GITHUB_OUTPUT"
+
+  server:
+    needs: scope
+    if: needs.scope.outputs.server == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.12.1'
+      - run: bash scripts/check.sh server
+
+  android:
+    needs: scope
+    if: needs.scope.outputs.android == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: bash scripts/check.sh android
+
+  macos:
+    needs: scope
+    if: needs.scope.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check.sh macos
+
+  gate:
+    name: Siki gate
+    if: always()
+    needs: [scope, server, android, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require success for every selected target
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            . as $jobs | .scope.result == "success" and
+            all("server", "android", "macos";
+              ($jobs.scope.outputs[.] == "true" and $jobs[.].result == "success") or
+              ($jobs.scope.outputs[.] == "false" and $jobs[.].result == "skipped"))
+          ' <<< "$JOBS"

@@ -5,6 +5,7 @@ set -euo pipefail
 # Uses official Apple Accessibility (AXUIElement) APIs with LSUIElement=true (no Dock icon).
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$REPO_ROOT/scripts/with-device-lock.sh"
 SRC="$REPO_ROOT/server/src/siki/analysis/macos/siki_duet_bridge.swift"
 OUT_DIR="${SIKI_DATA_DIR:-$REPO_ROOT/data}/bin"
 APP_BUNDLE="$OUT_DIR/SikiDuetBridge.app"

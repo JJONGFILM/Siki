@@ -1,0 +1,57 @@
+name: Merge internal tasks
+
+on:
+  workflow_run:
+    workflows: [Siki checks]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'task/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      pull-requests: read
+      contents: write
+    steps:
+      # Only this default-branch workflow has write access. Never load PR code or artifacts here.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            if (!run.head_branch.startsWith('task/') || run.path !== '.github/workflows/checks.yml' ||
+                run.pull_requests.length !== 1) {
+              return core.notice('No unique pull request for Siki checks.');
+            }
+            const [tested] = run.pull_requests;
+            const {data: attempt} = await github.rest.actions.listJobsForWorkflowRunAttempt({
+              ...context.repo, run_id: run.id, attempt_number: run.run_attempt
+            });
+            if (!attempt.jobs.some(job => job.name === 'Siki gate' && job.conclusion === 'success')) {
+              return core.setFailed('The required Siki gate did not pass.');
+            }
+            const {data: main} = await github.rest.repos.getBranch({...context.repo, branch: 'main'});
+            if (!main.protected) return core.setFailed('Protect main and require Siki gate before merging.');
+
+            const target = {...context.repo, pull_number: tested.number};
+            const {data: pr} = await github.rest.pulls.get(target);
+            const repo = context.payload.repository;
+            if (pr.state !== 'open' || pr.draft !== false || pr.user?.id !== repo.owner.id ||
+                pr.head.repo?.id !== repo.id || pr.head.ref !== run.head_branch ||
+                pr.base.ref !== 'main' || tested.base.ref !== 'main' ||
+                pr.head.sha !== tested.head.sha || pr.head.sha !== run.head_sha ||
+                pr.base.sha !== tested.base.sha || pr.base.sha !== main.commit.sha ||
+                pr.mergeable !== true || pr.mergeable_state !== 'clean') {
+              return core.notice('Not a current, clean owner task. Leave it with the originating session.');
+            }
+            const {data: result} = await github.rest.pulls.merge({
+              ...target, sha: tested.head.sha, merge_method: 'squash'
+            });
+            if (!result.merged) core.setFailed(result.message);

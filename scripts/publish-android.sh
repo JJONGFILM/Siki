@@ -7,6 +7,7 @@ RELEASE_NOTES="${1:-Siki 최신 업데이트}"
 SERVER_URL="${SIKI_SERVER_URL:-http://10.0.2.2:8765}"
 LAN_URL="${SIKI_LAN_URL:-http://192.168.0.1:8765}"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/with-device-lock.sh"
 ANDROID_DIR="$ROOT_DIR/clients/android"
 RELEASES_DIR="${SIKI_DATA_DIR:-$ROOT_DIR/data}/releases"
 

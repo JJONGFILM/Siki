@@ -4,6 +4,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT_DIR/scripts/with-device-lock.sh"
 MACOS_DIR="$ROOT_DIR/clients/macos"
 OUT_DIR="${SIKI_DIST_DIR:-$ROOT_DIR/data/releases}"
 APP_NAME="Siki"
@@ -30,6 +31,7 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 mkdir -p "$APP_BUNDLE/Contents/Resources/siki-server"
 rsync -a \
   --exclude '.venv' \
+  --exclude '.env*' \
   --exclude '__pycache__' \
   --exclude '.pytest_cache' \
   --exclude '.ruff_cache' \
