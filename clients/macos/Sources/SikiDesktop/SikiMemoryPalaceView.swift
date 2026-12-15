@@ -598,12 +598,13 @@ struct SikiMemoryPalaceView: View {
                         vm.subMode = mode
                     } label: {
                         Text(subModeLabel(mode))
-                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                            .font(.system(size: 12, weight: active ? .semibold : .medium))
                             .foregroundStyle(active ? Color.white : SikiColor.inkSecondary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
                             .background(active ? SikiColor.ink : SikiColor.subtle)
                             .clipShape(Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                 }
