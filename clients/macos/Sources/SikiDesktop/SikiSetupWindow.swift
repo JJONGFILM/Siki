@@ -4,6 +4,7 @@ import SwiftUI
 
 enum SikiSetupTab: String, CaseIterable, Identifiable {
     case palace = "기억 궁전"
+    case glossary = "고유명사 사전"
     case pairing = "폰 연결 (QR)"
     case speech = "음성 인식"
     case agents = "외부 에이전트"
@@ -66,11 +67,14 @@ struct SikiSetupWindow: View {
             if uiState.activeTab == .palace {
                 SikiMemoryPalaceView(manager: manager)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if uiState.activeTab == .glossary {
+                SikiGlossaryView(manager: manager)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         switch uiState.activeTab {
-                        case .palace:
+                        case .palace, .glossary:
                             EmptyView()
                         case .pairing:
                             pairingSection
@@ -289,6 +293,30 @@ struct SikiSetupWindow: View {
                             .font(.system(size: 12, design: .monospaced))
                     }
                     .padding(.top, 2)
+                }
+
+                Divider().overlay(SikiColor.border).padding(.vertical, 4)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("고유명사 · 인물 사전 관리")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(SikiColor.ink)
+                        Text("가족·반려동물·친구·동료 이름을 등록하면 전사와 문맥 다듬기에 자동 반영됩니다.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SikiColor.inkMuted)
+                    }
+                    Spacer()
+                    Button("사전 열기 →") {
+                        uiState.activeTab = .glossary
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.vermilion)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(SikiColor.vermilionSoft)
+                    .clipShape(Capsule())
                 }
             }
             .sikiCard()
