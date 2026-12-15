@@ -416,3 +416,73 @@ print(json.dumps({{
     assert "이전 대화와 무관한 새 주제라면" in events[0]["message"]
     assert "#여행" in events[0]["message"]
     assert "#siki" in events[2]["message"]
+
+
+def _locale_bridge(tmp_path: Path, **overrides: str) -> ClaudeDuetMacBridge:
+    return ClaudeDuetMacBridge(SikiSettings(data_dir=tmp_path, duet_bridge_channel="siki", **overrides))
+
+
+def test_duet_message_carries_korea_locale_for_shopping_only_where_relevant(tmp_path: Path) -> None:
+    bridge = _locale_bridge(tmp_path)
+
+    shop = build_handoff_envelope(
+        transcript_id="tr_loc1",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="목걸이 거치대 후보 조사",
+        source_excerpt="목걸이 거치대 찾아줘",
+        structured_payload={"topic": "shopping"},
+    )
+    shop_msg = bridge.format_message(shop)
+    general_line = next(line for line in shop_msg.splitlines() if line.startswith("• 기준: "))
+    assert "대한민국" in general_line and "원(KRW)" in general_line
+    shop_line = next(line for line in shop_msg.splitlines() if line.startswith("• 쇼핑 기준: "))
+    assert "쿠팡, 네이버 쇼핑, 11번가" in shop_line
+    assert "관부가세" in shop_line
+    # Locale lines sit between the excerpt line and the guidance paragraph
+    lines = shop_msg.splitlines()
+    excerpt_idx = next(i for i, line in enumerate(lines) if line.startswith("• 발화 원문:"))
+    assert lines[excerpt_idx + 1].startswith("• 기준: ")
+    assert lines[excerpt_idx + 2].startswith("• 쇼핑 기준: ")
+    assert lines[excerpt_idx + 3] == ""
+
+    travel = build_handoff_envelope(
+        transcript_id="tr_loc2",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="다음 주 도쿄 항공권과 숙소 조사",
+        source_excerpt="다음 주에 도쿄 가자고.",
+        structured_payload={"topic": "travel"},
+    )
+    travel_msg = bridge.format_message(travel)
+    assert "• 기준: 사용자는 대한민국에 살아." in travel_msg
+    assert "쇼핑 기준" not in travel_msg
+
+    approved = build_handoff_envelope(
+        transcript_id="tr_loc3",
+        action_tier=ActionTier.COMMIT_ACTION,
+        target_agent=TargetAgent.PICKLE,
+        instruction="강남역 식당 예약",
+        source_excerpt="강남역 식당 예약해줘",
+    )
+    approved.approval_state = ApprovalState.APPROVED
+    approved_msg = bridge.format_message(approved)
+    assert "사용자 승인 완료" in approved_msg
+    assert "• 기준: 사용자는 대한민국에 살아." in approved_msg
+
+
+def test_duet_message_without_country_has_no_locale_lines(tmp_path: Path) -> None:
+    bridge = _locale_bridge(tmp_path, user_country="")
+    shop = build_handoff_envelope(
+        transcript_id="tr_loc4",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="목걸이 거치대 후보 조사",
+        source_excerpt="목걸이 거치대 찾아줘",
+        structured_payload={"topic": "shopping"},
+    )
+    msg = bridge.format_message(shop)
+    assert "• 기준" not in msg
+    assert "쇼핑 기준" not in msg
+    assert "대한민국" not in msg
+    assert '• 발화 원문: "목걸이 거치대 찾아줘"\n\n' in msg
