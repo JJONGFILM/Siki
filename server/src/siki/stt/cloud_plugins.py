@@ -156,13 +156,12 @@ class ClovaSpeechTranscriber(Transcriber):
 
 
 class GeminiTranscriber(Transcriber):
-    """Google Gemini Korean STT plugin supporting `gemini-transcribe-1` / `gemini-3.5-transcribe`
-    (native `audioTranscriptionConfig`) with automatic 429 fallback to `gemini-3.5-flash`.
+    """Google Gemini Korean STT plugin supporting `gemini-transcribe-1`
+    (native `audioTranscriptionConfig`) with optional explicit fallback model.
     """
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-    DEFAULT_FALLBACK_MODEL = "gemini-3.5-transcribe"
-    FINAL_MULTIMODAL_FALLBACK = "gemini-3.5-flash"
+    DEFAULT_FALLBACK_MODEL = ""
 
     def __init__(
         self,
@@ -376,11 +375,6 @@ class GeminiTranscriber(Transcriber):
         candidate_models: list[str] = [self.model]
         if self.fallback_model and self.fallback_model not in candidate_models:
             candidate_models.append(self.fallback_model)
-        if (
-            self.fallback_model
-            and self.FINAL_MULTIMODAL_FALLBACK not in candidate_models
-        ):
-            candidate_models.append(self.FINAL_MULTIMODAL_FALLBACK)
 
         used_model = self.model
         raw_out = ""
