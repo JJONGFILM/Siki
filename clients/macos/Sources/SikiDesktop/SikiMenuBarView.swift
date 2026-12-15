@@ -5,7 +5,7 @@ import SwiftUI
 struct SikiMenuBarView: View {
     @ObservedObject var manager: SikiServerManager
     @ObservedObject var uiState: SikiDesktopUIState
-    let onOpenSetup: () -> Void
+    let onOpenTab: (SikiSetupTab) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -34,7 +34,7 @@ struct SikiMenuBarView: View {
                             .foregroundStyle(SikiColor.ink)
                         Text(
                             manager.health.online
-                                ? "STT: \(manager.health.sttBackend) · 분석: \(manager.health.analysisMode)"
+                                ? "STT: \(manager.health.sttBackend) · 판별: \(manager.health.decisionBackend)"
                                 : "시작을 누르면 폰과 외부 에이전트가 연결돼요"
                         )
                         .font(.system(size: 11))
@@ -84,7 +84,7 @@ struct SikiMenuBarView: View {
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         Button("크게 보기") {
-                            onOpenSetup()
+                            onOpenTab(.pairing)
                         }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: .semibold))
@@ -153,25 +153,26 @@ struct SikiMenuBarView: View {
             // Footer Actions
             HStack(spacing: 8) {
                 Button {
-                    onOpenSetup()
+                    onOpenTab(.palace)
                 } label: {
-                    Text("설정 및 온보딩")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(SikiColor.ink)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(SikiColor.ivory)
-                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(SikiColor.border, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    HStack(spacing: 5) {
+                        Image(systemName: "building.columns.fill")
+                            .font(.system(size: 11))
+                        Text("기억 궁전 열기")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(SikiColor.ink)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
                 }
                 .buttonStyle(.plain)
 
                 Button {
-                    if let url = URL(string: manager.endpoints.localUrl) {
-                        NSWorkspace.shared.open(url)
-                    }
+                    onOpenTab(.pairing)
                 } label: {
-                    Text("웹 콘솔")
+                    Text("설정")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(SikiColor.inkSecondary)
                         .padding(.horizontal, 12)

@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 final class SikiDesktopUIState: ObservableObject {
-    @Published var activeTab: SikiSetupTab = .pairing
+    @Published var activeTab: SikiSetupTab = .palace
     @Published var menuCopiedBadge: String?
     @Published var setupToast: String?
 
@@ -51,9 +51,9 @@ final class SikiAppDelegate: NSObject, NSApplicationDelegate {
             rootView: SikiMenuBarView(
                 manager: manager,
                 uiState: uiState,
-                onOpenSetup: { [weak self] in
+                onOpenTab: { [weak self] tab in
                     self?.popover?.performClose(nil)
-                    self?.showSetupWindow()
+                    self?.showMainWindow(tab: tab)
                 }
             )
         )
@@ -72,11 +72,22 @@ final class SikiAppDelegate: NSObject, NSApplicationDelegate {
 
         manager.startMonitoring()
 
-        // If user launched Siki.app directly (or passed --open-setup), show the setup window cleanly
-        if CommandLine.arguments.contains("--open-setup") ||
-           !FileManager.default.fileExists(atPath: SikiDesktopConfigStore().configURL.path) {
-            showSetupWindow()
+        // Open Memory Palace by default when launched directly (or pairing if first-time setup)
+        let firstTime = !FileManager.default.fileExists(atPath: SikiDesktopConfigStore().configURL.path)
+        if CommandLine.arguments.contains("--open-setup") {
+            showMainWindow(tab: .pairing)
+        } else if firstTime {
+            showMainWindow(tab: .palace)
+        } else {
+            showMainWindow(tab: .palace)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow(tab: .palace)
+        }
+        return true
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -90,7 +101,8 @@ final class SikiAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    func showSetupWindow() {
+    func showMainWindow(tab: SikiSetupTab = .palace) {
+        uiState.activeTab = tab
         if let existing = setupWindow {
             existing.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -100,12 +112,12 @@ final class SikiAppDelegate: NSObject, NSApplicationDelegate {
             rootView: SikiSetupWindow(manager: manager, uiState: uiState)
         )
         let win = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 560, height: 620),
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 650),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        win.title = "Siki Desktop"
+        win.title = "Siki Desktop — 기억 궁전"
         win.contentViewController = hosting
         win.center()
         win.isReleasedWhenClosed = false

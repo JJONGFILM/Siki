@@ -1,0 +1,955 @@
+import SikiDesktopCore
+import SwiftUI
+
+enum PalaceSubMode: String, CaseIterable, Identifiable {
+    case rooms = "주제 방"
+    case episodes = "대화 묶음"
+    case transcripts = "원문 · 튜닝"
+
+    var id: String { rawValue }
+}
+
+private struct DomainOption: Identifiable {
+    let key: String
+    let label: String
+    var id: String { key }
+}
+
+private let domainOptions: [DomainOption] = [
+    DomainOption(key: "all", label: "전체"),
+    DomainOption(key: "travel", label: "여행"),
+    DomainOption(key: "work", label: "업무"),
+    DomainOption(key: "shopping", label: "쇼핑"),
+    DomainOption(key: "life", label: "일상"),
+    DomainOption(key: "people", label: "사람"),
+    DomainOption(key: "ideas", label: "아이디어"),
+    DomainOption(key: "general", label: "일반"),
+]
+
+private func domainKoreanLabel(_ domain: String) -> String {
+    domainOptions.first(where: { $0.key == domain.lowercased() })?.label ?? domain
+}
+
+private func factKindLabel(_ kind: String) -> String {
+    switch kind.lowercased() {
+    case "decision": return "결정"
+    case "preference": return "취향"
+    case "open_question": return "미결"
+    case "prep_result": return "Duet 조사"
+    default: return "사실"
+    }
+}
+
+private func factKindColor(_ kind: String) -> (fg: Color, bg: Color) {
+    switch kind.lowercased() {
+    case "decision": return (SikiColor.vermilion, SikiColor.vermilionSoft)
+    case "preference": return (SikiColor.sage, SikiColor.sageBg)
+    case "prep_result": return (SikiColor.slate, SikiColor.slateBg)
+    case "open_question": return (SikiColor.warning, SikiColor.warningBg)
+    default: return (SikiColor.inkSecondary, SikiColor.subtle)
+    }
+}
+
+private func shortTimestamp(_ iso: String) -> String {
+    let fmt = ISO8601DateFormatter()
+    fmt.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let fallbackFmt = ISO8601DateFormatter()
+    guard let date = fmt.date(from: iso) ?? fallbackFmt.date(from: iso) else {
+        return String(iso.prefix(16)).replacingOccurrences(of: "T", with: " ")
+    }
+    let out = DateFormatter()
+    out.locale = Locale(identifier: "ko_KR")
+    out.dateFormat = "M/d HH:mm"
+    return out.string(from: date)
+}
+
+@MainActor
+final class SikiMemoryPalaceViewModel: ObservableObject {
+    @Published var subMode: PalaceSubMode = .rooms
+    @Published var searchQuery: String = ""
+    @Published var selectedDomain: String = "all"
+    @Published var includeSuperseded: Bool = false
+
+    @Published var rooms: [MemoryRoomSummaryCard] = []
+    @Published var selectedRoomId: String?
+    @Published var selectedRoomDetail: MemoryRoomDetail?
+    @Published var episodes: [EpisodeRow] = []
+    @Published var transcripts: [TranscriptRow] = []
+    @Published var speechMemory: SpeechMemoryOverview?
+
+    @Published var isLoading: Bool = false
+    @Published var isFlushing: Bool = false
+    @Published var errorMessage: String?
+    @Published var toastMessage: String?
+
+    @Published var editingRoomTitle: String = ""
+    @Published var isEditingTitle: Bool = false
+    @Published var expandedEpisodeIds: Set<String> = []
+    @Published var editingTranscriptId: String?
+    @Published var editingTranscriptText: String = ""
+
+    func loadAll(client: SikiMemoryPalaceClient) async {
+        isLoading = true
+        errorMessage = nil
+        defer { isLoading = false }
+
+        do {
+            async let fetchedRooms = client.fetchRooms(
+                query: searchQuery.isEmpty ? nil : searchQuery,
+                domain: selectedDomain == "all" ? nil : selectedDomain,
+                limit: 60
+            )
+            async let fetchedEpisodes = client.fetchEpisodes(
+                query: searchQuery.isEmpty ? nil : searchQuery,
+                includeOpen: true,
+                limit: 30
+            )
+            async let fetchedTranscripts = client.fetchTranscripts(
+                query: searchQuery.isEmpty ? nil : searchQuery,
+                limit: 25
+            )
+            async let fetchedSpeech = client.fetchSpeechMemory(limit: 25)
+
+            rooms = try await fetchedRooms
+            episodes = try await fetchedEpisodes
+            transcripts = try await fetchedTranscripts
+            speechMemory = try? await fetchedSpeech
+
+            if let currentId = selectedRoomId, rooms.contains(where: { $0.room.roomId == currentId }) {
+                await loadRoomDetail(client: client, roomId: currentId)
+            } else if let first = rooms.first {
+                selectedRoomId = first.room.roomId
+                await loadRoomDetail(client: client, roomId: first.room.roomId)
+            } else {
+                selectedRoomId = nil
+                selectedRoomDetail = nil
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadRoomDetail(client: SikiMemoryPalaceClient, roomId: String) async {
+        selectedRoomId = roomId
+        isEditingTitle = false
+        do {
+            let detail = try await client.fetchRoomDetail(
+                roomId: roomId,
+                includeSuperseded: includeSuperseded
+            )
+            selectedRoomDetail = detail
+            editingRoomTitle = detail.room.title
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func flushOpenEpisodes(client: SikiMemoryPalaceClient) async {
+        isFlushing = true
+        defer { isFlushing = false }
+        do {
+            let count = try await client.flushEpisodes()
+            showToast(count > 0 ? "열린 대화 \(count)건을 기억 궁전에 정리했어요." : "정리할 열린 대화가 없어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveRoomTitle(client: SikiMemoryPalaceClient) async {
+        guard let roomId = selectedRoomId else { return }
+        let trimmed = editingRoomTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            _ = try await client.updateRoom(roomId: roomId, title: trimmed)
+            isEditingTitle = false
+            showToast("주제 방 이름을 바꿨어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func deleteFact(client: SikiMemoryPalaceClient, factId: String) async {
+        do {
+            try await client.deleteFact(factId: factId)
+            showToast("선택한 기억 항목을 삭제했어요.")
+            if let roomId = selectedRoomId {
+                await loadRoomDetail(client: client, roomId: roomId)
+            }
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveTranscriptCalibration(
+        client: SikiMemoryPalaceClient,
+        transcriptId: String,
+        correctedText: String?,
+        isSelfConfirmed: Bool?
+    ) async {
+        do {
+            try await client.calibrateTranscript(
+                transcriptId: transcriptId,
+                correctedText: correctedText,
+                isSelfConfirmed: isSelfConfirmed
+            )
+            editingTranscriptId = nil
+            showToast("교정 내용을 음성 메모리에 기억시켰어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func retranscribe(client: SikiMemoryPalaceClient, transcriptId: String) async {
+        do {
+            try await client.retranscribeTranscript(transcriptId: transcriptId)
+            showToast("학습된 단어를 반영해 다시 받아썼어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            if self?.toastMessage == message { self?.toastMessage = nil }
+        }
+    }
+}
+
+struct SikiMemoryPalaceView: View {
+    @ObservedObject var manager: SikiServerManager
+    @StateObject private var vm = SikiMemoryPalaceViewModel()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            topToolbar
+
+            if let err = vm.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(SikiColor.warning)
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SikiColor.ink)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(10)
+                .background(SikiColor.warningBg)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 20)
+            }
+
+            if let toast = vm.toastMessage {
+                Text(toast)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(SikiColor.sage)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+            }
+
+            if !manager.health.online {
+                offlineBanner
+            } else {
+                switch vm.subMode {
+                case .rooms:
+                    roomsWorkspace
+                case .episodes:
+                    episodesListView
+                case .transcripts:
+                    transcriptsView
+                }
+            }
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 12)
+        .task {
+            if manager.health.online {
+                await vm.loadAll(client: manager.palaceClient)
+            }
+        }
+        .onChange(of: manager.health.online) { _, isOnline in
+            if isOnline {
+                Task { await vm.loadAll(client: manager.palaceClient) }
+            }
+        }
+    }
+
+    private var topToolbar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SikiColor.inkMuted)
+                    TextField("기억 궁전 검색 (예: 도쿄, 예산, 메구미)...", text: $vm.searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .onSubmit {
+                            Task { await vm.loadAll(client: manager.palaceClient) }
+                        }
+                    if !vm.searchQuery.isEmpty {
+                        Button {
+                            vm.searchQuery = ""
+                            Task { await vm.loadAll(client: manager.palaceClient) }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(SikiColor.inkMuted)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(SikiColor.ivory)
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(SikiColor.border, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+
+                Button {
+                    Task { await vm.flushOpenEpisodes(client: manager.palaceClient) }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 11))
+                        Text(vm.isFlushing ? "정리 중..." : "지금 정리")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(SikiColor.vermilion)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isFlushing || !manager.health.online)
+
+                Button {
+                    Task { await vm.loadAll(client: manager.palaceClient) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                        .padding(7)
+                        .background(SikiColor.ivory)
+                        .overlay(RoundedRectangle(cornerRadius: 9).stroke(SikiColor.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(vm.isLoading)
+            }
+
+            HStack(spacing: 6) {
+                ForEach(PalaceSubMode.allCases) { mode in
+                    let active = vm.subMode == mode
+                    Button {
+                        vm.subMode = mode
+                    } label: {
+                        Text(subModeLabel(mode))
+                            .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? Color.white : SikiColor.inkSecondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(active ? SikiColor.ink : SikiColor.subtle)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+
+                if manager.health.online {
+                    let isJev = manager.health.decisionBackend.hasPrefix("jev")
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(isJev ? SikiColor.sage : SikiColor.inkMuted)
+                            .frame(width: 6, height: 6)
+                        Text(isJev ? "Jev Fast Lane 활성" : manager.health.decisionBackend)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(SikiColor.ivory)
+                    .overlay(Capsule().stroke(SikiColor.border, lineWidth: 1))
+                    .clipShape(Capsule())
+                }
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func subModeLabel(_ mode: PalaceSubMode) -> String {
+        switch mode {
+        case .rooms: return "주제 방 (\(vm.rooms.count))"
+        case .episodes: return "대화 묶음 (\(vm.episodes.count))"
+        case .transcripts: return "원문 · 튜닝 (\(vm.transcripts.count))"
+        }
+    }
+
+    private var offlineBanner: some View {
+        VStack(spacing: 10) {
+            Spacer()
+            Image(systemName: "waveform.slash")
+                .font(.system(size: 28))
+                .foregroundStyle(SikiColor.inkMuted)
+            Text("Siki 서버가 꺼져 있어요")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(SikiColor.ink)
+            Text("서버를 켜면 기억 궁전 방과 대화 묶음이 바로 나타납니다.")
+                .font(.system(size: 12))
+                .foregroundStyle(SikiColor.inkMuted)
+            Button("서버 시작") {
+                Task { await manager.startServer() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(Color.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(SikiColor.vermilion)
+            .clipShape(Capsule())
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Rooms Master-Detail Workspace
+
+    private var roomsWorkspace: some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(domainOptions) { opt in
+                        let selected = vm.selectedDomain == opt.key
+                        Button {
+                            vm.selectedDomain = opt.key
+                            Task { await vm.loadAll(client: manager.palaceClient) }
+                        } label: {
+                            Text(opt.label)
+                                .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? SikiColor.vermilion : SikiColor.inkSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(selected ? SikiColor.vermilionSoft : SikiColor.ivory)
+                                .overlay(
+                                    Capsule().stroke(
+                                        selected ? SikiColor.vermilionHalo : SikiColor.border,
+                                        lineWidth: 1
+                                    )
+                                )
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
+
+            if vm.rooms.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Image(systemName: "building.columns")
+                        .font(.system(size: 28))
+                        .foregroundStyle(SikiColor.inkMuted)
+                    Text("아직 만들어진 기억 궁전 방이 없어요")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Text("폰으로 대화를 녹음하면 주제를 기준으로 방이 자동으로 생기고 최신 요약이 쌓입니다.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SikiColor.inkMuted)
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(alignment: .top, spacing: 12) {
+                    // Left: Room list
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(vm.rooms) { card in
+                                let isSelected = card.room.roomId == vm.selectedRoomId
+                                Button {
+                                    Task {
+                                        await vm.loadRoomDetail(
+                                            client: manager.palaceClient,
+                                            roomId: card.room.roomId
+                                        )
+                                    }
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 5) {
+                                        HStack(spacing: 6) {
+                                            Text(domainKoreanLabel(card.room.domain))
+                                                .font(.system(size: 10, weight: .semibold))
+                                                .foregroundStyle(SikiColor.slate)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(SikiColor.slateBg)
+                                                .clipShape(Capsule())
+                                            Spacer()
+                                            Text("대화 \(card.room.episodeCount)건")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(SikiColor.inkMuted)
+                                        }
+                                        Text(card.room.title)
+                                            .font(.system(size: 13.5, weight: .bold))
+                                            .foregroundStyle(SikiColor.ink)
+                                            .lineLimit(1)
+                                        if !card.room.livingSummary.isEmpty {
+                                            Text(card.room.livingSummary)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(SikiColor.inkSecondary)
+                                                .lineLimit(2)
+                                        }
+                                    }
+                                    .padding(11)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(isSelected ? SikiColor.vermilionSoft : SikiColor.ivory)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .stroke(
+                                                isSelected ? SikiColor.vermilionHalo : SikiColor.border,
+                                                lineWidth: isSelected ? 1.5 : 1
+                                            )
+                                    )
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.bottom, 12)
+                    }
+                    .frame(width: 245)
+
+                    // Right: Room detail
+                    ScrollView {
+                        if let detail = vm.selectedRoomDetail {
+                            roomDetailPanel(detail)
+                        } else {
+                            Text("왼쪽에서 주제 방을 선택해 주세요.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SikiColor.inkMuted)
+                                .frame(maxWidth: .infinity, minHeight: 240)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .padding(.horizontal, 20)
+            }
+        }
+    }
+
+    private func roomDetailPanel(_ detail: MemoryRoomDetail) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Room Header + Rename
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(domainKoreanLabel(detail.room.domain))
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.slate)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(SikiColor.slateBg)
+                        .clipShape(Capsule())
+                    Text("대화 \(detail.room.episodeCount)건 · 갱신 \(shortTimestamp(detail.room.updatedAt))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(SikiColor.inkMuted)
+                    Spacer()
+                    if !vm.isEditingTitle {
+                        Button("이름 수정") {
+                            vm.editingRoomTitle = detail.room.title
+                            vm.isEditingTitle = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                    }
+                }
+
+                if vm.isEditingTitle {
+                    HStack(spacing: 6) {
+                        TextField("주제 방 이름", text: $vm.editingRoomTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 14, weight: .semibold))
+                        Button("저장") {
+                            Task { await vm.saveRoomTitle(client: manager.palaceClient) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(SikiColor.ink)
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                        Button("취소") {
+                            vm.isEditingTitle = false
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(SikiColor.inkMuted)
+                    }
+                } else {
+                    Text(detail.room.title)
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(SikiColor.ink)
+                }
+
+                if !detail.room.livingSummary.isEmpty {
+                    Text(detail.room.livingSummary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                        .lineSpacing(3)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SikiColor.paper)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+            }
+            .sikiCard(padding: 14)
+
+            // Facts / Decisions / Preferences / Duet Prep Results
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("축적된 기억 & Duet 조사 이력 (\(detail.facts.count))")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    Toggle("이전 이력 포함", isOn: $vm.includeSuperseded)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                        .onChange(of: vm.includeSuperseded) { _, _ in
+                            if let rid = vm.selectedRoomId {
+                                Task { await vm.loadRoomDetail(client: manager.palaceClient, roomId: rid) }
+                            }
+                        }
+                }
+
+                if detail.facts.isEmpty {
+                    Text("아직 추출된 핵심 사실이 없습니다.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SikiColor.inkMuted)
+                } else {
+                    ForEach(detail.facts) { fact in
+                        let superseded = fact.status == "superseded"
+                        let colors = factKindColor(fact.kind)
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(factKindLabel(fact.kind))
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(superseded ? SikiColor.inkMuted : colors.fg)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(superseded ? SikiColor.subtle : colors.bg)
+                                .clipShape(Capsule())
+                                .padding(.top, 1)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(fact.content)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(superseded ? SikiColor.inkMuted : SikiColor.ink)
+                                    .strikethrough(superseded)
+                                if !fact.factKey.isEmpty || superseded {
+                                    Text(
+                                        [
+                                            fact.factKey.isEmpty ? nil : "항목: \(fact.factKey)",
+                                            superseded ? "새 결정으로 대체됨" : nil,
+                                        ]
+                                        .compactMap { $0 }
+                                        .joined(separator: " · ")
+                                    )
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(SikiColor.inkMuted)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Button {
+                                Task { await vm.deleteFact(client: manager.palaceClient, factId: fact.factId) }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(SikiColor.inkMuted)
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                            .help("이 기억 항목 삭제")
+                        }
+                        .padding(9)
+                        .background(SikiColor.paper.opacity(superseded ? 0.55 : 1.0))
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                }
+            }
+            .sikiCard(padding: 14)
+
+            // Linked Episodes
+            VStack(alignment: .leading, spacing: 8) {
+                Text("연결된 대화 묶음 (\(detail.episodes.count))")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(SikiColor.ink)
+                if detail.episodes.isEmpty {
+                    Text("연결된 대화가 아직 없습니다.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SikiColor.inkMuted)
+                } else {
+                    ForEach(detail.episodes) { ep in
+                        episodeCard(ep, roomTitle: nil)
+                    }
+                }
+            }
+            .sikiCard(padding: 14)
+        }
+        .padding(.bottom, 12)
+    }
+
+    // MARK: - Episodes Timeline View
+
+    private var episodesListView: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if vm.episodes.isEmpty {
+                    Text("아직 묶인 대화가 없어요. 대화가 끝나면(75초 침묵 또는 '지금 정리') 여기에 한 덩어리로 정리됩니다.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(SikiColor.inkMuted)
+                        .padding(20)
+                } else {
+                    ForEach(vm.episodes) { row in
+                        episodeCard(row.episode, roomTitle: row.room?.title)
+                            .sikiCard(padding: 13)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 14)
+        }
+    }
+
+    private func episodeCard(_ ep: EpisodeItem, roomTitle: String?) -> some View {
+        let expanded = vm.expandedEpisodeIds.contains(ep.episodeId)
+        let isOpen = ep.status == "open"
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(isOpen ? "진행 중" : "정리됨")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isOpen ? SikiColor.warning : SikiColor.sage)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(isOpen ? SikiColor.warningBg : SikiColor.sageBg)
+                    .clipShape(Capsule())
+
+                if let rTitle = roomTitle {
+                    Text(rTitle)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.slate)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(SikiColor.slateBg)
+                        .clipShape(Capsule())
+                }
+
+                if ep.continuityAction == "continue" {
+                    Text("직전 대화 이어짐")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(SikiColor.vermilion)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(SikiColor.vermilionSoft)
+                        .clipShape(Capsule())
+                }
+
+                Spacer()
+                Text("조각 \(ep.transcriptIds.count)개 · \(shortTimestamp(ep.endedAt))")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(SikiColor.inkMuted)
+            }
+
+            Text(ep.title.isEmpty ? "(진행 중인 대화)" : ep.title)
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(SikiColor.ink)
+
+            if !ep.summary.isEmpty {
+                Text(ep.summary)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SikiColor.inkSecondary)
+                    .lineSpacing(2)
+            }
+
+            Button(expanded ? "원문 접기" : "전체 대화 원문 보기") {
+                if expanded {
+                    vm.expandedEpisodeIds.remove(ep.episodeId)
+                } else {
+                    vm.expandedEpisodeIds.insert(ep.episodeId)
+                }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(SikiColor.slate)
+
+            if expanded {
+                Text(ep.combinedText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(SikiColor.ink)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SikiColor.paper)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    // MARK: - Transcripts & Speech Memory Tuning View
+
+    private var transcriptsView: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                if let mem = vm.speechMemory {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("내 음성 메모리 (한국어 맞춤 단어)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(SikiColor.ink)
+                            Spacer()
+                            Text("교정 \(mem.totalCorrections)회 · 성문 \(Int(mem.selfVoiceSeconds))초")
+                                .font(.system(size: 11))
+                                .foregroundStyle(SikiColor.inkMuted)
+                        }
+                        if mem.terms.isEmpty {
+                            Text("아래 전사에서 틀린 단어를 고쳐 저장하면 다음 전사부터 자동으로 반영됩니다.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SikiColor.inkMuted)
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(mem.terms) { term in
+                                        let prefix = term.confusedForms.isEmpty
+                                            ? ""
+                                            : "\(term.confusedForms.joined(separator: "/")) → "
+                                        Text("\(prefix)\(term.term)")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(SikiColor.ink)
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 4)
+                                            .background(SikiColor.subtle)
+                                            .clipShape(Capsule())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .sikiCard(padding: 13)
+                }
+
+                ForEach(vm.transcripts) { row in
+                    let tr = row.transcript
+                    let editing = vm.editingTranscriptId == tr.transcriptId
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Text(tr.hasSelfSpeech ? "내 목소리" : "주변/타인")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(tr.hasSelfSpeech ? SikiColor.sage : SikiColor.warning)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(tr.hasSelfSpeech ? SikiColor.sageBg : SikiColor.warningBg)
+                                .clipShape(Capsule())
+                            Text("\(tr.kind) · \(tr.sttEngine)")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(SikiColor.inkMuted)
+                            Spacer()
+                            Text(shortTimestamp(tr.createdAt))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(SikiColor.inkMuted)
+                        }
+
+                        if editing {
+                            TextEditor(text: $vm.editingTranscriptText)
+                                .font(.system(size: 12.5))
+                                .frame(minHeight: 68)
+                                .padding(4)
+                                .background(SikiColor.paper)
+                                .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.vermilionHalo, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                            HStack(spacing: 8) {
+                                Button("고쳐서 기억시키기") {
+                                    Task {
+                                        await vm.saveTranscriptCalibration(
+                                            client: manager.palaceClient,
+                                            transcriptId: tr.transcriptId,
+                                            correctedText: vm.editingTranscriptText,
+                                            isSelfConfirmed: nil
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(SikiColor.vermilion)
+                                .clipShape(Capsule())
+
+                                Button("취소") {
+                                    vm.editingTranscriptId = nil
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SikiColor.inkMuted)
+                            }
+                        } else {
+                            Text(tr.fullText)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SikiColor.ink)
+                                .textSelection(.enabled)
+
+                            HStack(spacing: 8) {
+                                Button("고치기") {
+                                    vm.editingTranscriptId = tr.transcriptId
+                                    vm.editingTranscriptText = tr.fullText
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(SikiColor.inkSecondary)
+
+                                Button("다시 받아쓰기") {
+                                    Task {
+                                        await vm.retranscribe(
+                                            client: manager.palaceClient,
+                                            transcriptId: tr.transcriptId
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(SikiColor.slate)
+
+                                Button(tr.hasSelfSpeech ? "남의 목소리" : "내 목소리 맞음") {
+                                    Task {
+                                        await vm.saveTranscriptCalibration(
+                                            client: manager.palaceClient,
+                                            transcriptId: tr.transcriptId,
+                                            correctedText: nil,
+                                            isSelfConfirmed: !tr.hasSelfSpeech
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(SikiColor.inkMuted)
+                            }
+                        }
+                    }
+                    .sikiCard(padding: 13)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 14)
+        }
+    }
+}

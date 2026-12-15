@@ -54,8 +54,9 @@ Episode에서 생성된 Tier 2(`proactive_prep`) / Tier 3(`commit_action`) Hando
 
 ---
 
-## 4. 주요 MCP 도구 및 REST API
+## 4. 주요 MCP 도구, Mac 앱 및 REST API
 
+- **macOS 네이티브 앱 (`Siki.app`)**: 메뉴바 `기억 궁전 열기` 또는 메인 창의 `기억 궁전` 탭에서 주제 방(`Rooms`), 대화 묶음(`Episodes`), 원문 교정·음성 메모리(`Transcripts`)를 웹 콘솔 없이 바로 조회·검색·편집할 수 있습니다.
 - **MCP 도구**: `list_memory_rooms`, `get_memory_room`, `search_memory_palace`, `list_episodes` (+ `report_prep_result` 자동 기억 궁전 기록)
 - **REST API**:
   - `GET /v1/episodes`, `GET /v1/episodes/{id}`, `POST /v1/episodes/flush`, `POST /v1/episodes/{src}/merge/{dst}`

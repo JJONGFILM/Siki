@@ -6,6 +6,9 @@ public struct SikiHealthSnapshot: Equatable, Sendable {
     public let online: Bool
     public let sttBackend: String
     public let analysisMode: String
+    public let decisionBackend: String
+    public let fastLaneEnabled: Bool
+    public let memoryPalaceEnabled: Bool
     public let selfVoiceEnrolled: Bool
     public let duetBridgeEnabled: Bool
     public let duetBridgeTrusted: Bool
@@ -15,6 +18,9 @@ public struct SikiHealthSnapshot: Equatable, Sendable {
         online: false,
         sttBackend: "-",
         analysisMode: "-",
+        decisionBackend: "-",
+        fastLaneEnabled: false,
+        memoryPalaceEnabled: false,
         selfVoiceEnrolled: false,
         duetBridgeEnabled: false,
         duetBridgeTrusted: false,
@@ -55,6 +61,10 @@ public final class SikiServerManager: ObservableObject {
 
     public var mcpUrl: String {
         endpoints.mcpEndpoint(token: config.mcpToken)
+    }
+
+    public var palaceClient: SikiMemoryPalaceClient {
+        SikiMemoryPalaceClient(baseUrl: endpoints.localUrl, apiKey: config.apiKey)
     }
 
     public func startMonitoring() {
@@ -114,6 +124,9 @@ public final class SikiServerManager: ObservableObject {
                 online: true,
                 sttBackend: (obj["stt_backend"] as? String) ?? "-",
                 analysisMode: (obj["analysis_mode"] as? String) ?? "-",
+                decisionBackend: (obj["decision_backend"] as? String) ?? "default",
+                fastLaneEnabled: (obj["fast_lane_enabled"] as? Bool) ?? false,
+                memoryPalaceEnabled: (obj["memory_palace_enabled"] as? Bool) ?? false,
                 selfVoiceEnrolled: (obj["self_voice_enrolled"] as? Bool) ?? false,
                 duetBridgeEnabled: duetEnabled,
                 duetBridgeTrusted: duetTrusted,
