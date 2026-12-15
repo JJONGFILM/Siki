@@ -170,6 +170,19 @@ struct SikiMenuBarView: View {
                 .buttonStyle(.plain)
 
                 Button {
+                    onOpenTab(.glossary)
+                } label: {
+                    Text("고유명사")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(SikiColor.vermilion)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(SikiColor.vermilionSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+
+                Button {
                     onOpenTab(.pairing)
                 } label: {
                     Text("설정")
