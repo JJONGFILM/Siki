@@ -40,6 +40,12 @@ struct SikiMenuBarView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(SikiColor.inkMuted)
                         .lineLimit(1)
+                        if let activeApp = manager.activeDictationApp {
+                            Text("Speakly 받아쓰기 감지 중 · 폰 녹음 자동 스킵 (\(activeApp))")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(SikiColor.vermilion)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer()
                     if manager.health.online {

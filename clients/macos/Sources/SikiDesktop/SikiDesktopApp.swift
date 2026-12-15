@@ -90,6 +90,10 @@ final class SikiAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        manager.stopMonitoring()
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 

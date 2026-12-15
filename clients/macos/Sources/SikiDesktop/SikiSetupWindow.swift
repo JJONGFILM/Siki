@@ -352,6 +352,57 @@ struct SikiSetupWindow: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
+                    Text("Mac 받아쓰기(Speakly) 중복 방지")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    if let activeApp = manager.activeDictationApp {
+                        Text("감지 중 · \(activeApp)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(SikiColor.vermilion)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(SikiColor.vermilionSoft)
+                            .clipShape(Capsule())
+                    } else if manager.config.dictationSuppressionEnabled {
+                        Text("대기 중 · 스킵 \(manager.skippedDictationChunks)건")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(SikiColor.sage)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(SikiColor.sageBg)
+                            .clipShape(Capsule())
+                    }
+                }
+
+                Toggle(
+                    "Genspark Speakly 등 Mac 받아쓰기 앱이 마이크를 쓸 때 폰 녹음 자동 스킵",
+                    isOn: $manager.config.dictationSuppressionEnabled
+                )
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(SikiColor.ink)
+                .onChange(of: manager.config.dictationSuppressionEnabled) { _, _ in
+                    manager.startDictationMonitor()
+                }
+
+                if manager.config.dictationSuppressionEnabled {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("감시 대상 받아쓰기 앱 (번들 ID / 이름 쉼표 구분 · 화상회의 Zoom/Meet은 유지)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        TextField(
+                            MacDictationMonitor.defaultPatterns,
+                            text: $manager.config.dictationSuppressionApps
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11.5, design: .monospaced))
+                    }
+                }
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
                     Text("내 목소리 구분 엄격도")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(SikiColor.ink)

@@ -36,9 +36,12 @@ public final class SikiServerManager: ObservableObject {
     @Published public var isBusy: Bool = false
     @Published public var statusMessage: String = ""
     @Published public var accessibilityTrusted: Bool = false
+    @Published public var activeDictationApp: String?
+    @Published public var skippedDictationChunks: Int = 0
 
     private let store: SikiDesktopConfigStore
     private var pollTimer: Timer?
+    private var dictationMonitor: MacDictationMonitor?
 
     public init(store: SikiDesktopConfigStore = SikiDesktopConfigStore()) {
         self.store = store
@@ -69,6 +72,7 @@ public final class SikiServerManager: ObservableObject {
 
     public func startMonitoring() {
         pollTimer?.invalidate()
+        startDictationMonitor()
         Task { await refresh() }
         pollTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
@@ -80,6 +84,29 @@ public final class SikiServerManager: ObservableObject {
     public func stopMonitoring() {
         pollTimer?.invalidate()
         pollTimer = nil
+        stopDictationMonitor()
+    }
+
+    public func startDictationMonitor() {
+        if dictationMonitor == nil {
+            dictationMonitor = MacDictationMonitor { [weak self] activeBundle in
+                Task { @MainActor [weak self] in
+                    self?.activeDictationApp = activeBundle
+                }
+            }
+        }
+        dictationMonitor?.configure(
+            enabled: config.dictationSuppressionEnabled,
+            patternsRaw: config.dictationSuppressionApps,
+            baseUrl: endpoints.localUrl,
+            apiKey: config.apiKey
+        )
+        dictationMonitor?.start()
+    }
+
+    public func stopDictationMonitor() {
+        dictationMonitor?.stop()
+        activeDictationApp = nil
     }
 
     public func refresh() async {
@@ -120,6 +147,17 @@ public final class SikiServerManager: ObservableObject {
                 }
             }
 
+            if let supUrl = URL(string: "\(endpoints.localUrl)/v1/capture/suppression") {
+                var sReq = URLRequest(url: supUrl, timeoutInterval: 2.5)
+                sReq.setValue(config.apiKey, forHTTPHeaderField: "X-API-Key")
+                if let (sData, sResp) = try? await URLSession.shared.data(for: sReq),
+                   let sHttp = sResp as? HTTPURLResponse, sHttp.statusCode == 200,
+                   let sObj = try? JSONSerialization.jsonObject(with: sData) as? [String: Any],
+                   let skipped = sObj["skipped_chunks"] as? Int {
+                    skippedDictationChunks = skipped
+                }
+            }
+
             health = SikiHealthSnapshot(
                 online: true,
                 sttBackend: (obj["stt_backend"] as? String) ?? "-",
@@ -145,6 +183,7 @@ public final class SikiServerManager: ObservableObject {
             try writeLaunchAgentPlist()
             await reloadLaunchAgent()
             try? await Task.sleep(nanoseconds: 1_800_000_000)
+            startDictationMonitor()
             await refresh()
             statusMessage = health.online ? "설정을 저장하고 서버를 다시 시작했어요." : "설정은 저장했지만 서버 응답을 기다리는 중이에요."
         } catch {
