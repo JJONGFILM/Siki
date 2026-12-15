@@ -170,10 +170,34 @@ class AudioPipelineProcessor:
 
     def _collect_recent_utterances(self, session_id: str, *, limit: int = 4) -> list[str]:
         open_ep = self.db.get_latest_open_episode(session_id)
-        if open_ep is None or not open_ep.transcript_ids:
-            return []
-        prior_trs = self.db.get_transcripts_by_ids(open_ep.transcript_ids[-limit:])
-        return [t.full_text.strip() for t in prior_trs if t.full_text.strip()][-limit:]
+        if open_ep is not None and open_ep.transcript_ids:
+            prior_trs = self.db.get_transcripts_by_ids(open_ep.transcript_ids[-limit:])
+            lines = [t.full_text.strip() for t in prior_trs if t.full_text.strip()][-limit:]
+            if lines:
+                return lines
+        # Fall back to the tail of the latest finalized episode within 30 minutes
+        recent_ep = self.db.get_latest_finalized_episode(within_minutes=30)
+        if recent_ep is not None:
+            src_text = (recent_ep.polished_text or recent_ep.combined_text).strip()
+            if src_text:
+                return [ln.strip() for ln in src_text.splitlines() if ln.strip()][-min(limit, 3) :]
+        return []
+
+    @staticmethod
+    def _format_entity_profiles(terms: list) -> list[str]:
+        profiles: list[str] = []
+        for t in terms:
+            meta: list[str] = []
+            if getattr(t, "category", ""):
+                meta.append(t.category)
+            if getattr(t, "description", ""):
+                meta.append(t.description)
+            aliases = getattr(t, "aliases", None) or []
+            if aliases:
+                meta.append(f"별명: {', '.join(aliases[:4])}")
+            if meta:
+                profiles.append(f"{t.term} ({' · '.join(meta)})")
+        return profiles
 
     def _collect_palace_vocab(self, *, limit: int = 25) -> list[str]:
         rooms = self.db.list_memory_rooms(limit=10)
@@ -231,9 +255,13 @@ class AudioPipelineProcessor:
                     self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
                     return transcript
 
-            memory_terms = self.db.list_speech_memory_terms(limit=30)
+            memory_terms = self.db.list_speech_memory_terms(limit=50)
             palace_terms = self._collect_palace_vocab(limit=25)
-            active_vocab = list(dict.fromkeys([*(t.term for t in memory_terms), *palace_terms]))[:80]
+            alias_terms = [a for t in memory_terms for a in t.aliases if a]
+            active_vocab = list(
+                dict.fromkeys([*(t.term for t in memory_terms), *alias_terms, *palace_terms])
+            )[:120]
+            entity_profiles = self._format_entity_profiles(memory_terms)
             recent_context = self._collect_recent_utterances(chunk.session_id, limit=4)
             confusion_pairs = [
                 (wrong, term.term)
@@ -375,6 +403,7 @@ class AudioPipelineProcessor:
                     recent_utterances=recent_context,
                     confusion_pairs=confusion_pairs,
                     palace_terms=active_vocab,
+                    entity_profiles=entity_profiles,
                 )
                 enriched_segments = polish_out.segments
                 cleaned_full_text = polish_out.polished_text or cleaned_full_text

@@ -254,6 +254,22 @@ class SikiDatabase:
                 self._conn.execute(
                     "ALTER TABLE episodes ADD COLUMN polished_text TEXT NOT NULL DEFAULT ''"
                 )
+            term_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(speech_memory_terms)").fetchall()
+            }
+            if "category" not in term_cols:
+                self._conn.execute(
+                    "ALTER TABLE speech_memory_terms ADD COLUMN category TEXT NOT NULL DEFAULT ''"
+                )
+            if "description" not in term_cols:
+                self._conn.execute(
+                    "ALTER TABLE speech_memory_terms ADD COLUMN description TEXT NOT NULL DEFAULT ''"
+                )
+            if "aliases_json" not in term_cols:
+                self._conn.execute(
+                    "ALTER TABLE speech_memory_terms ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
+                )
             self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -742,6 +758,10 @@ class SikiDatabase:
         term: str,
         *,
         confused_form: str | None = None,
+        category: str | None = None,
+        description: str | None = None,
+        aliases: list[str] | None = None,
+        confused_forms: list[str] | None = None,
         weight_delta: float = 1.0,
         source: str = "correction",
     ) -> SpeechMemoryTerm:
@@ -757,59 +777,187 @@ class SikiDatabase:
                 confused = list(json.loads(row["confused_forms_json"]))
                 if confused_form and confused_form != clean and confused_form not in confused:
                     confused.append(confused_form)
-                new_weight = float(row["weight"]) + weight_delta
-                new_count = int(row["correction_count"]) + (1 if source == "correction" else 0)
+                if confused_forms is not None:
+                    merged_conf = [c.strip() for c in confused_forms if c.strip() and c.strip() != clean]
+                    confused = list(dict.fromkeys([*confused, *merged_conf]))
+                existing_aliases = list(json.loads(row["aliases_json"] or "[]"))
+                if aliases is not None:
+                    clean_aliases = [a.strip() for a in aliases if a.strip() and a.strip() != clean]
+                    new_aliases = list(dict.fromkeys(clean_aliases))
+                else:
+                    new_aliases = existing_aliases
+                new_category = (category.strip() if category is not None else row["category"]) or ""
+                new_desc = (description.strip() if description is not None else row["description"]) or ""
+                new_weight = max(0.1, float(row["weight"]) + weight_delta)
+                new_count = int(row["correction_count"]) + (
+                    1 if source in ("correction", "palace_edit") else 0
+                )
+                new_source = row["source"] if (row["source"] == "manual" and source != "manual") else source
                 self._conn.execute(
                     """
                     UPDATE speech_memory_terms
-                    SET confused_forms_json = ?, weight = ?, correction_count = ?,
+                    SET category = ?, description = ?, aliases_json = ?,
+                        confused_forms_json = ?, weight = ?, correction_count = ?,
                         source = ?, last_seen_at = ?
                     WHERE term = ?
                     """,
                     (
+                        new_category,
+                        new_desc,
+                        json.dumps(new_aliases, ensure_ascii=False),
                         json.dumps(confused, ensure_ascii=False),
                         new_weight,
                         new_count,
-                        source,
+                        new_source,
                         now_iso,
                         clean,
                     ),
                 )
             else:
-                confused = [confused_form] if (confused_form and confused_form != clean) else []
+                confused = []
+                if confused_form and confused_form != clean:
+                    confused.append(confused_form)
+                if confused_forms:
+                    for c in confused_forms:
+                        cc = c.strip()
+                        if cc and cc != clean and cc not in confused:
+                            confused.append(cc)
+                new_aliases = list(
+                    dict.fromkeys(a.strip() for a in (aliases or []) if a.strip() and a.strip() != clean)
+                )
+                new_category = (category or "").strip()
+                new_desc = (description or "").strip()
                 new_weight = max(0.1, weight_delta)
-                new_count = 1 if source == "correction" else 0
+                new_count = 1 if source in ("correction", "palace_edit") else 0
+                new_source = source
                 self._conn.execute(
                     """
                     INSERT INTO speech_memory_terms (
-                        term, confused_forms_json, weight, correction_count, source, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        term, category, description, aliases_json,
+                        confused_forms_json, weight, correction_count, source, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         clean,
+                        new_category,
+                        new_desc,
+                        json.dumps(new_aliases, ensure_ascii=False),
                         json.dumps(confused, ensure_ascii=False),
                         new_weight,
                         new_count,
-                        source,
+                        new_source,
                         now_iso,
                     ),
                 )
             self._conn.commit()
             return SpeechMemoryTerm(
                 term=clean,
+                category=new_category,
+                description=new_desc,
+                aliases=new_aliases,
                 confused_forms=confused,
                 weight=new_weight,
                 correction_count=new_count,
-                source=source,
+                source=new_source,
                 last_seen_at=now,
             )
 
-    def list_speech_memory_terms(self, limit: int = 25) -> list[SpeechMemoryTerm]:
+    def upsert_glossary_term(
+        self,
+        term: str,
+        *,
+        category: str = "",
+        description: str = "",
+        aliases: list[str] | None = None,
+        confused_forms: list[str] | None = None,
+    ) -> SpeechMemoryTerm:
+        """Create or update a user-registered proper noun / person entry with high priority."""
+        clean = term.strip()
+        now = utc_now()
+        now_iso = _dt_to_iso(now)
+        clean_aliases = list(
+            dict.fromkeys(a.strip() for a in (aliases or []) if a.strip() and a.strip() != clean)
+        )
+        clean_confused = list(
+            dict.fromkeys(c.strip() for c in (confused_forms or []) if c.strip() and c.strip() != clean)
+        )
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM speech_memory_terms WHERE term = ?",
+                (clean,),
+            ).fetchone()
+            if row:
+                new_weight = max(float(row["weight"]), 5.0)
+                new_count = int(row["correction_count"])
+                self._conn.execute(
+                    """
+                    UPDATE speech_memory_terms
+                    SET category = ?, description = ?, aliases_json = ?,
+                        confused_forms_json = ?, weight = ?, source = 'manual', last_seen_at = ?
+                    WHERE term = ?
+                    """,
+                    (
+                        category.strip(),
+                        description.strip(),
+                        json.dumps(clean_aliases, ensure_ascii=False),
+                        json.dumps(clean_confused, ensure_ascii=False),
+                        new_weight,
+                        now_iso,
+                        clean,
+                    ),
+                )
+            else:
+                new_weight = 5.0
+                new_count = 0
+                self._conn.execute(
+                    """
+                    INSERT INTO speech_memory_terms (
+                        term, category, description, aliases_json,
+                        confused_forms_json, weight, correction_count, source, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'manual', ?)
+                    """,
+                    (
+                        clean,
+                        category.strip(),
+                        description.strip(),
+                        json.dumps(clean_aliases, ensure_ascii=False),
+                        json.dumps(clean_confused, ensure_ascii=False),
+                        new_weight,
+                        new_count,
+                        now_iso,
+                    ),
+                )
+            self._conn.commit()
+            return SpeechMemoryTerm(
+                term=clean,
+                category=category.strip(),
+                description=description.strip(),
+                aliases=clean_aliases,
+                confused_forms=clean_confused,
+                weight=new_weight,
+                correction_count=new_count,
+                source="manual",
+                last_seen_at=now,
+            )
+
+    def delete_speech_term(self, term: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM speech_memory_terms WHERE term = ?",
+                (term.strip(),),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_speech_memory_terms(self, limit: int = 50) -> list[SpeechMemoryTerm]:
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM speech_memory_terms
-                ORDER BY weight DESC, last_seen_at DESC
+                ORDER BY
+                    CASE WHEN source = 'manual' THEN 0 ELSE 1 END ASC,
+                    weight DESC,
+                    last_seen_at DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -817,6 +965,9 @@ class SikiDatabase:
             return [
                 SpeechMemoryTerm(
                     term=r["term"],
+                    category=r["category"] or "",
+                    description=r["description"] or "",
+                    aliases=json.loads(r["aliases_json"] or "[]"),
                     confused_forms=json.loads(r["confused_forms_json"]),
                     weight=r["weight"],
                     correction_count=r["correction_count"],
@@ -1337,6 +1488,48 @@ class SikiDatabase:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
             return [self._row_to_memory_fact(r) for r in rows]
+
+    def get_memory_fact(self, fact_id: str) -> MemoryFact | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memory_facts WHERE fact_id = ?",
+                (fact_id,),
+            ).fetchone()
+            return self._row_to_memory_fact(row) if row else None
+
+    def update_memory_fact(
+        self,
+        fact_id: str,
+        *,
+        content: str | None = None,
+        kind: MemoryFactKind | None = None,
+        fact_key: str | None = None,
+    ) -> MemoryFact | None:
+        with self._lock:
+            existing = self.get_memory_fact(fact_id)
+            if not existing:
+                return None
+            new_content = content.strip() if content is not None and content.strip() else existing.content
+            new_kind = kind if kind is not None else existing.kind
+            new_key = fact_key.strip() if fact_key is not None else existing.fact_key
+            now = utc_now()
+            self._conn.execute(
+                """
+                UPDATE memory_facts
+                SET content = ?, kind = ?, fact_key = ?, updated_at = ?
+                WHERE fact_id = ?
+                """,
+                (new_content, new_kind.value, new_key, _dt_to_iso(now), fact_id),
+            )
+            self._conn.commit()
+            return existing.model_copy(
+                update={
+                    "content": new_content,
+                    "kind": new_kind,
+                    "fact_key": new_key,
+                    "updated_at": now,
+                }
+            )
 
     def delete_memory_fact(self, fact_id: str) -> bool:
         with self._lock:

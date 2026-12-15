@@ -406,3 +406,141 @@ async def test_pipeline_passes_recent_context_to_stt_and_stores_episode_polished
         assert h["stt_polish_backend"] == "heuristic"
 
     app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_gemini_transcribe_native_diarization_splits_speakers(tmp_path: Path) -> None:
+    wav_path = tmp_path / "conv.wav"
+    wav_path.write_bytes(make_wav_bytes(duration_seconds=3.0, base_freq=200.0))
+
+    seen_cfg: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_cfg.update(body["generationConfig"]["audioTranscriptionConfig"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "와서 돈을 실제로 받아야 하는 건가요?",
+                                    "audioTranscription": {
+                                        "text": "와서 돈을 실제로 받아야 하는 건가요?",
+                                        "speakerLabel": "spk:0",
+                                    },
+                                },
+                                {
+                                    "text": "네.",
+                                    "audioTranscription": {
+                                        "text": "네.",
+                                        "speakerLabel": "spk:1",
+                                    },
+                                },
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    stt = GeminiTranscriber(
+        api_key="test-gemini-key",
+        model="gemini-transcribe-1",
+        http_transport=httpx.MockTransport(handler),
+    )
+    res = await stt.transcribe(wav_path, language="ko")
+    assert seen_cfg.get("diarization") is True
+    assert len(res.segments) == 2
+    assert res.segments[0].speaker_id == "spk_0"
+    assert res.segments[1].speaker_id == "spk_1"
+    assert res.segments[1].text == "네."
+
+
+@pytest.mark.asyncio
+async def test_glossary_and_palace_edit_auto_tuning_loop(tmp_path: Path) -> None:
+    settings = SikiSettings(
+        data_dir=tmp_path / "palace_edit",
+        api_key="edit-key",
+        stt_backend="mock",
+        speaker_backend="spectral",
+        analysis_mode="passthrough",
+        episode_silence_seconds=75.0,
+        stt_polish_enabled=True,
+        stt_polish_backend="auto",
+    )
+    app = create_app(settings, mount_mcp=False)
+    headers = {"X-API-Key": settings.api_key}
+    wav = make_wav_bytes(duration_seconds=1.5, base_freq=180.0)
+    t0 = utc_now() - timedelta(minutes=2)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        # 1) Register personal glossary entry (pet / family / colleague)
+        reg = await client.post(
+            "/v1/memory/speech/terms",
+            headers=headers,
+            json={
+                "term": "제법이",
+                "category": "반려동물",
+                "description": "우리집 강아지",
+                "aliases": ["제법"],
+                "confused_forms": ["재법이"],
+            },
+        )
+        assert reg.status_code == 200
+        assert reg.json()["description"] == "우리집 강아지"
+        assert reg.json()["aliases"] == ["제법"]
+
+        # 2) Create and finalize an episode
+        up = await client.post(
+            "/v1/chunks/upload",
+            headers=headers,
+            data={
+                "session_id": "sess_edit",
+                "started_at": t0.isoformat(),
+                "ended_at": (t0 + timedelta(seconds=2)).isoformat(),
+                "duration_seconds": "2.0",
+            },
+            files={"audio": ("e1.wav", wav, "audio/wav")},
+        )
+        await app.state.processor.process_chunk(up.json()["chunk_id"])
+        flush = await client.post("/v1/episodes/flush", headers=headers, json={"force": True})
+        assert flush.status_code == 200
+        ep_id = flush.json()["items"][0]["episode"]["episode_id"]
+        room_id = flush.json()["items"][0]["room"]["room_id"]
+
+        # 3) Edit episode polished_text -> auto-learns diff into speech_memory_terms
+        patch_ep = await client.patch(
+            f"/v1/episodes/{ep_id}",
+            headers=headers,
+            json={
+                "title": "도쿄 여행과 서빈이 일정",
+                "polished_text": "도쿄 여행이나 갈까? 내일 오후 3시에 서빈이 식당 예약해줘.",
+                "learn_from_edits": True,
+            },
+        )
+        assert patch_ep.status_code == 200
+        assert patch_ep.json()["episode"]["title"] == "도쿄 여행과 서빈이 일정"
+        assert any(p["right"] == "서빈이" for p in patch_ep.json()["learned_pairs"])
+
+        # 4) Edit a MemoryFact inside the room -> updates fact + refreshes room summary + learns diff
+        room_detail = (await client.get(f"/v1/memory/palace/rooms/{room_id}", headers=headers)).json()
+        assert room_detail["facts"]
+        fact_id = room_detail["facts"][0]["fact_id"]
+        patch_fact = await client.patch(
+            f"/v1/memory/palace/facts/{fact_id}",
+            headers=headers,
+            json={"content": "박수지와 함께 도쿄 여행 계획 확정", "learn_from_edits": True},
+        )
+        assert patch_fact.status_code == 200
+        assert "박수지" in patch_fact.json()["fact"]["content"]
+
+        # 5) Delete a glossary term cleanly
+        del_resp = await client.delete("/v1/memory/speech/terms/제법이", headers=headers)
+        assert del_resp.status_code == 200
+        assert del_resp.json()["deleted"] is True
+
+    app.state.db.close()
