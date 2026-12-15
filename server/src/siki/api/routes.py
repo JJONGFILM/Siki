@@ -89,6 +89,13 @@ class EvaluateUtteranceRequest(BaseModel):
     recent_utterances: list[str] = Field(default_factory=list)
 
 
+class CaptureSuppressionRequest(BaseModel):
+    active: bool
+    app_bundle_id: str = ""
+    source: str = "mac_dictation"
+    observed_at: datetime | None = None
+
+
 @router.get("/", response_class=HTMLResponse)
 async def web_console() -> HTMLResponse:
     return HTMLResponse(content=WEB_UI_HTML)
@@ -102,6 +109,7 @@ async def health(request: Request) -> dict[str, object]:
     decision_gate = getattr(request.app.state, "decision_gate", None)
     polisher = getattr(request.app.state, "polisher", None)
     transcriber = getattr(request.app.state, "transcriber", None)
+    suppression = getattr(request.app.state, "suppression", None)
     return {
         "status": "ok",
         "version": "0.1.0",
@@ -115,6 +123,7 @@ async def health(request: Request) -> dict[str, object]:
         "audio_retention_days": settings.audio_retention_days,
         "self_voice_enrolled": any(p.is_self for p in profiles),
         "duet_bridge_enabled": bool(duet_bridge and duet_bridge.enabled),
+        "dictation_suppression_active": bool(suppression and suppression.is_active()),
     }
 
 
@@ -1018,6 +1027,27 @@ async def delete_memory_fact_route(request: Request, fact_id: str) -> dict[str, 
     if not deleted:
         raise HTTPException(status_code=404, detail="Memory fact not found")
     return {"deleted": True, "fact_id": fact_id}
+
+
+@router.post("/v1/capture/suppression", dependencies=[Depends(require_api_key)])
+async def report_capture_suppression(
+    request: Request,
+    body: CaptureSuppressionRequest,
+) -> dict[str, object]:
+    """Report Mac dictation mic activity (e.g. Genspark Speakly) to skip duplicate phone chunks."""
+    tracker = request.app.state.suppression
+    return tracker.report_state(
+        active=body.active,
+        app_bundle_id=body.app_bundle_id,
+        source=body.source,
+        observed_at=body.observed_at,
+    )
+
+
+@router.get("/v1/capture/suppression", dependencies=[Depends(require_api_key)])
+async def get_capture_suppression_status(request: Request) -> dict[str, object]:
+    """Return active Mac dictation suppression state and skipped chunk count."""
+    return request.app.state.suppression.status()
 
 
 @router.post("/v1/decision/evaluate", dependencies=[Depends(require_api_key)])

@@ -23,6 +23,7 @@ from siki.domain.models import (
     TranscriptSegment,
 )
 from siki.memory.palace import FinalizedEpisodeResult, MemoryPalaceEngine
+from siki.pipeline.suppression import DictationSuppressionTracker
 from siki.speaker.verifier import AudioTooShortError, SpeakerVerifier
 from siki.storage.audio_store import AudioStore
 from siki.storage.database import SikiDatabase
@@ -51,6 +52,7 @@ class AudioPipelineProcessor:
         proactive_runner: ProactivePrepRunner | None = None,
         webhook_notifier: HandoffWebhookNotifier | None = None,
         duet_bridge: ClaudeDuetMacBridge | None = None,
+        suppression: DictationSuppressionTracker | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -64,6 +66,7 @@ class AudioPipelineProcessor:
         self.proactive_runner = proactive_runner
         self.webhook_notifier = webhook_notifier
         self.duet_bridge = duet_bridge
+        self.suppression = suppression
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._worker_task: asyncio.Task[None] | None = None
@@ -226,6 +229,32 @@ class AudioPipelineProcessor:
 
         self.db.update_chunk_status(chunk_id, ChunkStatus.PROCESSING)
         try:
+            # Skip chunks overlapping active Mac dictation (e.g. Genspark Speakly) before STT/Handoff
+            if not bypass_pre_gate and self.suppression is not None:
+                overlap = self.suppression.find_overlap(chunk.started_at, chunk.ended_at)
+                if overlap is not None:
+                    skip_total = self.suppression.record_skip()
+                    logger.info(
+                        "Skipping chunk %s overlapping Mac dictation (%s, total_skipped=%d)",
+                        chunk_id,
+                        overlap.app_bundle_id,
+                        skip_total,
+                    )
+                    transcript = Transcript(
+                        transcript_id=f"tr_{uuid.uuid4().hex[:12]}",
+                        chunk_id=chunk.chunk_id,
+                        session_id=chunk.session_id,
+                        stt_engine=f"suppressed:mac_dictation({overlap.app_bundle_id})",
+                        language="ko-KR",
+                        kind=ConversationKind.BACKGROUND,
+                        full_text="",
+                        has_self_speech=False,
+                        segments=[],
+                    )
+                    transcript = self.db.save_transcript(transcript)
+                    self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
+                    return transcript
+
             profiles = self.db.list_voice_profiles()
             if (
                 not bypass_pre_gate

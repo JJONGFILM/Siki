@@ -73,6 +73,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
     public var serverRepoPath: String
     public var dataDirPath: String
     public var launchAtLogin: Bool
+    public var dictationSuppressionEnabled: Bool
+    public var dictationSuppressionApps: String
 
     public init(
         port: Int = 8765,
@@ -96,7 +98,9 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         memoryPalaceEnabled: Bool = true,
         serverRepoPath: String = "",
         dataDirPath: String = "",
-        launchAtLogin: Bool = true
+        launchAtLogin: Bool = true,
+        dictationSuppressionEnabled: Bool = true,
+        dictationSuppressionApps: String = MacDictationMonitor.defaultPatterns
     ) {
         self.port = port
         self.apiKey = apiKey
@@ -120,6 +124,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.serverRepoPath = serverRepoPath
         self.dataDirPath = dataDirPath
         self.launchAtLogin = launchAtLogin
+        self.dictationSuppressionEnabled = dictationSuppressionEnabled
+        self.dictationSuppressionApps = dictationSuppressionApps
     }
 
     public init(from decoder: Decoder) throws {
@@ -147,6 +153,9 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.serverRepoPath = try c.decodeIfPresent(String.self, forKey: .serverRepoPath) ?? ""
         self.dataDirPath = try c.decodeIfPresent(String.self, forKey: .dataDirPath) ?? ""
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
+        self.dictationSuppressionEnabled = try c.decodeIfPresent(Bool.self, forKey: .dictationSuppressionEnabled) ?? true
+        self.dictationSuppressionApps = try c.decodeIfPresent(String.self, forKey: .dictationSuppressionApps)
+            ?? MacDictationMonitor.defaultPatterns
     }
 
     public static func generateRandomToken(byteCount: Int = 24) -> String {

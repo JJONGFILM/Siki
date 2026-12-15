@@ -22,6 +22,7 @@ from siki.decision.jev_gate import JevDecisionGate
 from siki.mcp.server import create_mcp_server
 from siki.memory.palace import MemoryPalaceEngine
 from siki.pipeline.processor import AudioPipelineProcessor
+from siki.pipeline.suppression import DictationSuppressionTracker
 from siki.speaker.verifier import (
     SherpaCampplusExtractor,
     SpeakerVerifier,
@@ -87,6 +88,7 @@ def create_app(
     proactive_runner = ProactivePrepRunner(cfg, db, memory_palace=memory_palace)
     webhook_notifier = HandoffWebhookNotifier(cfg)
     duet_bridge = ClaudeDuetMacBridge(cfg)
+    suppression = DictationSuppressionTracker()
     processor = AudioPipelineProcessor(
         settings=cfg,
         db=db,
@@ -100,6 +102,7 @@ def create_app(
         proactive_runner=proactive_runner,
         webhook_notifier=webhook_notifier,
         duet_bridge=duet_bridge,
+        suppression=suppression,
     )
     mcp_server = create_mcp_server(db)
     mcp_http_app = (
@@ -144,6 +147,7 @@ def create_app(
     app.state.proactive_runner = proactive_runner
     app.state.webhook_notifier = webhook_notifier
     app.state.duet_bridge = duet_bridge
+    app.state.suppression = suppression
     app.state.processor = processor
     app.state.mcp_server = mcp_server
 
