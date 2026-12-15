@@ -30,6 +30,7 @@ from siki.domain.models import (
     utc_now,
 )
 from siki.storage.database import SikiDatabase
+from siki.stt.polisher import TranscriptPolisher
 
 logger = logging.getLogger(__name__)
 
@@ -182,11 +183,13 @@ class MemoryPalaceEngine:
         db: SikiDatabase,
         analysis_engine: AnalysisEngine,
         decision_gate: DecisionGate,
+        polisher: TranscriptPolisher | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.analysis_engine = analysis_engine
         self.decision_gate = decision_gate
+        self.polisher = polisher
         self._lock = asyncio.Lock()
 
     async def ingest_transcript(
@@ -527,8 +530,6 @@ class MemoryPalaceEngine:
         *,
         continuity_action: ContinuityAction,
     ) -> FinalizedEpisodeResult:
-        composite = self._build_composite_transcript(episode, transcripts)
-
         # Pre-load existing room context if this episode already belongs to a room (e.g. CONTINUE)
         existing_room = self.db.get_memory_room(episode.room_id) if episode.room_id else None
         pre_context = (
@@ -536,6 +537,35 @@ class MemoryPalaceEngine:
             if existing_room
             else None
         )
+
+        # Speakly-style Stage 2 holistic Episode polish (uses BOTH before & after context across all chunks!)
+        polished_text = episode.combined_text
+        if self.polisher is not None and self.settings.stt_polish_enabled:
+            mem_terms = self.db.list_speech_memory_terms(limit=30)
+            confusion_pairs = [
+                (wrong, t.term)
+                for t in mem_terms
+                for wrong in t.confused_forms
+                if wrong and t.term and wrong != t.term
+            ]
+            palace_vocab = [t.term for t in mem_terms]
+            if existing_room:
+                palace_vocab.extend([existing_room.title, *existing_room.keywords])
+            room_ctx_str = (
+                f"{existing_room.title}: {existing_room.living_summary}"
+                if existing_room
+                else ""
+            )
+            polished_text = await self.polisher.polish_episode(
+                episode.combined_text,
+                room_context=room_ctx_str,
+                confusion_pairs=confusion_pairs,
+                palace_terms=palace_vocab,
+            )
+
+        composite = self._build_composite_transcript(episode, transcripts)
+        if polished_text.strip() and len({s.speaker_id for s in composite.segments}) <= 1:
+            composite = composite.model_copy(update={"full_text": polished_text.strip()})
 
         analysis_out: AnalysisOutput = await self.analysis_engine.analyze(
             composite,
@@ -582,6 +612,7 @@ class MemoryPalaceEngine:
                 "topic_bucket": room.domain,
                 "room_id": room.room_id,
                 "continuity_action": continuity_action,
+                "polished_text": polished_text.strip() or episode.combined_text,
                 "summary": analysis_out.context.summary,
                 "entities": analysis_out.context.entities,
                 "schedule_items": analysis_out.context.schedule_items,

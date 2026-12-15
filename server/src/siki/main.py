@@ -30,6 +30,7 @@ from siki.speaker.verifier import (
 from siki.storage.audio_store import AudioStore
 from siki.storage.database import SikiDatabase
 from siki.stt.base import Transcriber
+from siki.stt.polisher import TranscriptPolisher
 from siki.stt.registry import build_transcriber
 
 
@@ -70,11 +71,13 @@ def create_app(
     else:
         gate = DefaultDecisionGate(cfg)
 
+    polisher = TranscriptPolisher(cfg)
     memory_palace = MemoryPalaceEngine(
         settings=cfg,
         db=db,
         analysis_engine=analysis_engine,
         decision_gate=gate,
+        polisher=polisher,
     )
     fast_lane = FastLaneService(
         settings=cfg,
@@ -93,6 +96,7 @@ def create_app(
         analysis_engine=analysis_engine,
         memory_palace=memory_palace,
         fast_lane=fast_lane,
+        polisher=polisher,
         proactive_runner=proactive_runner,
         webhook_notifier=webhook_notifier,
         duet_bridge=duet_bridge,
@@ -131,6 +135,7 @@ def create_app(
     app.state.db = db
     app.state.audio_store = audio_store
     app.state.transcriber = stt
+    app.state.polisher = polisher
     app.state.speaker_verifier = speaker_verifier
     app.state.analysis_engine = analysis_engine
     app.state.decision_gate = gate

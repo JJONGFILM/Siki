@@ -156,30 +156,38 @@ class ClovaSpeechTranscriber(Transcriber):
 
 
 class GeminiTranscriber(Transcriber):
-    """Google Gemini Korean STT plugin with native speaker-turn diarization & 429 fallback."""
+    """Google Gemini Korean STT plugin supporting `gemini-3.5-transcribe` (native
+    `audioTranscriptionConfig`) and multimodal `gemini-3.8-flash` diarization + 429 fallback.
+    """
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-    DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash-lite"
+    DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash"
 
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-3.5-flash-lite",
+        model: str = "gemini-3.5-transcribe",
         fallback_model: str = DEFAULT_FALLBACK_MODEL,
+        http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         if not api_key:
             raise ValueError("Gemini STT requires SIKI_GEMINI_API_KEY")
         self.api_key = api_key
         self.model = model
         self.fallback_model = fallback_model
+        self._http_transport = http_transport
 
     @property
     def name(self) -> str:
         return f"google:{self.model}"
 
     @staticmethod
+    def _is_dedicated_transcribe_model(model_name: str) -> bool:
+        return "transcribe" in model_name.lower()
+
+    @staticmethod
     def _supports_diarized_json(model_name: str) -> bool:
-        return "transcribe" not in model_name.lower()
+        return not GeminiTranscriber._is_dedicated_transcribe_model(model_name)
 
     @staticmethod
     def _parse_diarized_turns(raw_text: str, duration_ms: int) -> list[RawSegment]:
@@ -265,8 +273,10 @@ class GeminiTranscriber(Transcriber):
         audio_b64: str,
         language: str,
         custom_vocab: list[str] | None,
+        context_hints: list[str] | None = None,
     ) -> tuple[str, bool]:
         diarize = self._supports_diarized_json(model_name)
+        is_transcribe = self._is_dedicated_transcribe_model(model_name)
         parts: list[dict[str, object]] = [
             {
                 "inlineData": {
@@ -275,10 +285,27 @@ class GeminiTranscriber(Transcriber):
                 }
             }
         ]
-        if diarize:
+        clean_vocab = [v.strip() for v in (custom_vocab or []) if v and v.strip()]
+        clean_ctx = [c.strip() for c in (context_hints or []) if c and c.strip()][-4:]
+
+        payload: dict[str, object] = {"contents": [{"parts": parts}]}
+        if is_transcribe:
+            lang_code = "ko-KR" if language.startswith("ko") else language
+            audio_cfg: dict[str, object] = {"languageCodes": [lang_code]}
+            if clean_vocab:
+                audio_cfg["customVocabulary"] = list(dict.fromkeys(clean_vocab))[:200]
+            payload["generationConfig"] = {"audioTranscriptionConfig": audio_cfg}
+        elif diarize:
             vocab_clause = (
-                f" 참고 고유명사/용어: {', '.join(custom_vocab[:100])}."
-                if custom_vocab
+                f" 참고 고유명사/용어: {', '.join(clean_vocab[:100])}."
+                if clean_vocab
+                else ""
+            )
+            ctx_clause = (
+                " 직전 대화 맥락(참고용, 다시 출력하지 말 것): "
+                + " / ".join(clean_ctx)
+                + "."
+                if clean_ctx
                 else ""
             )
             parts.append(
@@ -289,26 +316,14 @@ class GeminiTranscriber(Transcriber):
                         "규칙: 같은 화자는 일관된 speaker ID(speaker_1, speaker_2...)를 쓰고, "
                         "짧은 대답('응', '어', '맞아' 등)이라도 화자가 바뀌면 반드시 별도 항목으로 나누며, "
                         "각 발화의 시작/종료 시각(ms)을 기입하고 원문을 빠짐없이 정확히 전사하세요. "
-                        f"사람 말소리가 전혀 없으면 빈 배열 []만 출력하세요.{vocab_clause}"
+                        f"사람 말소리가 전혀 없으면 빈 배열 []만 출력하세요.{ctx_clause}{vocab_clause}"
                     )
                 }
             )
-        elif custom_vocab:
-            vocab_hint = ", ".join(custom_vocab[:100])
-            parts.append(
-                {
-                    "text": (
-                        f"한국어({language}) 대화를 원문 그대로 정확히 전사하세요. "
-                        f"참고 고유명사/용어: {vocab_hint}"
-                    )
-                }
-            )
-
-        payload: dict[str, object] = {"contents": [{"parts": parts}]}
-        if diarize:
             payload["generationConfig"] = {
                 "responseMimeType": "application/json",
                 "temperature": 0.0,
+                "thinkingConfig": {"thinkingLevel": "minimal"},
             }
 
         endpoint = f"{self.BASE_URL}/{model_name}:generateContent"
@@ -337,6 +352,7 @@ class GeminiTranscriber(Transcriber):
         *,
         language: str = "ko",
         custom_vocab: list[str] | None = None,
+        context_hints: list[str] | None = None,
     ) -> STTResult:
         raw_bytes = audio_path.read_bytes()
         ext = audio_path.suffix.lower()
@@ -357,7 +373,7 @@ class GeminiTranscriber(Transcriber):
 
         audio_b64 = base64.b64encode(raw_bytes).decode("ascii")
         used_model = self.model
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        async with httpx.AsyncClient(timeout=60.0, transport=self._http_transport) as client:
             try:
                 raw_out, was_diarized = await self._call_model(
                     client,
@@ -366,6 +382,7 @@ class GeminiTranscriber(Transcriber):
                     audio_b64=audio_b64,
                     language=language,
                     custom_vocab=custom_vocab,
+                    context_hints=context_hints,
                 )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (500, 502, 503, 504):
@@ -377,9 +394,10 @@ class GeminiTranscriber(Transcriber):
                         audio_b64=audio_b64,
                         language=language,
                         custom_vocab=custom_vocab,
+                        context_hints=context_hints,
                     )
                 elif (
-                    exc.response.status_code in (404, 429)
+                    exc.response.status_code in (400, 404, 429)
                     and self.fallback_model
                     and self.fallback_model != self.model
                 ):
@@ -391,6 +409,7 @@ class GeminiTranscriber(Transcriber):
                         audio_b64=audio_b64,
                         language=language,
                         custom_vocab=custom_vocab,
+                        context_hints=context_hints,
                     )
                 else:
                     raise

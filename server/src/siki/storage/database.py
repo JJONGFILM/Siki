@@ -205,6 +205,7 @@ class SikiDatabase:
                     merged_into_episode_id TEXT,
                     transcript_ids_json TEXT NOT NULL,
                     combined_text TEXT NOT NULL,
+                    polished_text TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL,
                     entities_json TEXT NOT NULL,
                     schedule_items_json TEXT NOT NULL,
@@ -245,6 +246,14 @@ class SikiDatabase:
                     ON memory_facts(episode_id);
                 """
             )
+            ep_cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(episodes)").fetchall()
+            }
+            if "polished_text" not in ep_cols:
+                self._conn.execute(
+                    "ALTER TABLE episodes ADD COLUMN polished_text TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -902,11 +911,11 @@ class SikiDatabase:
                 INSERT INTO episodes (
                     episode_id, session_id, status, title, topic_bucket,
                     room_id, continuity_action, merged_into_episode_id,
-                    transcript_ids_json, combined_text, summary,
+                    transcript_ids_json, combined_text, polished_text, summary,
                     entities_json, schedule_items_json, task_items_json,
                     has_self_speech, started_at, ended_at, finalized_at,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(episode_id) DO UPDATE SET
                     session_id = excluded.session_id,
                     status = excluded.status,
@@ -917,6 +926,7 @@ class SikiDatabase:
                     merged_into_episode_id = excluded.merged_into_episode_id,
                     transcript_ids_json = excluded.transcript_ids_json,
                     combined_text = excluded.combined_text,
+                    polished_text = excluded.polished_text,
                     summary = excluded.summary,
                     entities_json = excluded.entities_json,
                     schedule_items_json = excluded.schedule_items_json,
@@ -938,6 +948,7 @@ class SikiDatabase:
                     episode.merged_into_episode_id,
                     json.dumps(episode.transcript_ids, ensure_ascii=False),
                     episode.combined_text,
+                    episode.polished_text,
                     episode.summary,
                     json.dumps(episode.entities, ensure_ascii=False),
                     json.dumps([s.model_dump() for s in episode.schedule_items], ensure_ascii=False),
@@ -1448,6 +1459,7 @@ class SikiDatabase:
             merged_into_episode_id=row["merged_into_episode_id"],
             transcript_ids=json.loads(row["transcript_ids_json"]),
             combined_text=row["combined_text"],
+            polished_text=row["polished_text"] if "polished_text" in row.keys() else "",
             summary=row["summary"],
             entities=json.loads(row["entities_json"]),
             schedule_items=[ScheduleItem(**i) for i in json.loads(row["schedule_items_json"])],

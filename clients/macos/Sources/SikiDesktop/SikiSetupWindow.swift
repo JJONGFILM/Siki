@@ -246,7 +246,18 @@ struct SikiSetupWindow: View {
                 }
 
                 if manager.config.sttBackend == .gemini {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Gemini 전사 모델 (비교 테스트 가능)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        Picker("Gemini 전사 모델", selection: $manager.config.geminiModel) {
+                            Text("gemini-3.5-transcribe (전사 전용 · 추천)").tag("gemini-3.5-transcribe")
+                            Text("gemini-3.8-flash (최신 풀 모델 · 화자 분리)").tag("gemini-3.8-flash")
+                            Text("gemini-3.5-flash (표준 · 화자 분리)").tag("gemini-3.5-flash")
+                            Text("gemini-3.5-flash-lite (초경량)").tag("gemini-3.5-flash-lite")
+                        }
+                        .labelsHidden()
+
                         Text("Google AI Studio API 키 (Gemini)")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SikiColor.inkSecondary)
@@ -256,6 +267,11 @@ struct SikiSetupWindow: View {
                     }
                     .padding(.top, 4)
                 }
+
+                Toggle("Speakly 스타일 앞뒤 문맥 다듬기 (더듬기 제거 · 고유명사 문맥 교정)", isOn: $manager.config.sttPolishEnabled)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(SikiColor.ink)
+                    .padding(.top, 4)
             }
             .sikiCard()
 

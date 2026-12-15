@@ -39,11 +39,18 @@ class SikiSettings(BaseSettings):
 
     # Optional cloud Korean STT credentials
     gemini_api_key: str = ""
-    gemini_stt_model: str = "gemini-3.5-flash-lite"
+    gemini_stt_model: str = "gemini-3.5-transcribe"
+    gemini_stt_fallback_model: str = "gemini-3.5-flash"
     returnzero_client_id: str = ""
     returnzero_client_secret: str = ""
     clova_speech_invoke_url: str = ""
     clova_speech_secret_key: str = ""
+
+    # Speakly-style context-aware transcript polishing (utterance & episode level)
+    stt_polish_enabled: bool = True
+    stt_polish_backend: Literal["auto", "gemini", "openai_compat", "off"] = "auto"
+    stt_polish_model: str = "gemini-3.5-flash"
+    stt_polish_timeout_seconds: float = Field(default=12.0, ge=1.0, le=60.0)
 
     # Speaker verification policy (empirically calibrated with 3D-Speaker Cam++ ONNX)
     speaker_backend: Literal["sherpa_campplus", "spectral"] = "sherpa_campplus"

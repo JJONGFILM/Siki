@@ -76,6 +76,7 @@ public struct EpisodeItem: Codable, Equatable, Identifiable, Sendable {
     public let continuityAction: String?
     public let transcriptIds: [String]
     public let combinedText: String
+    public let polishedText: String?
     public let summary: String
     public let entities: [String]
     public let hasSelfSpeech: Bool
@@ -94,6 +95,7 @@ public struct EpisodeItem: Codable, Equatable, Identifiable, Sendable {
         case continuityAction = "continuity_action"
         case transcriptIds = "transcript_ids"
         case combinedText = "combined_text"
+        case polishedText = "polished_text"
         case summary
         case entities
         case hasSelfSpeech = "has_self_speech"
