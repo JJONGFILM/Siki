@@ -544,3 +544,61 @@ async def test_glossary_and_palace_edit_auto_tuning_loop(tmp_path: Path) -> None
         assert del_resp.json()["deleted"] is True
 
     app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_polisher_never_corrupts_substrings_or_pre_mutates_before_llm(tmp_path: Path) -> None:
+    from siki.memory.speech_memory import extract_correction_pairs
+
+    # 1) 1-char confusion pairs (e.g., 뭐 -> 여보) must never corrupt 뭐야 -> 여보야
+    out = apply_heuristic_polish(
+        "너 컴퓨터? 뭐야? 뭐라고 물어봐야 될지도 모르겠네.",
+        confusion_pairs=[("뭐", "여보"), ("중국반", "중급반")],
+    )
+    assert "여보" not in out
+    assert "뭐야?" in out
+
+    # 2) extract_correction_pairs ignores 1-char wrong tokens & particle-only edits
+    assert extract_correction_pairs("뭐 먹어", "여보 먹어") == []
+    assert extract_correction_pairs("군만두를 먹었어", "군만두가 맛있어") == [
+        p
+        for p in extract_correction_pairs("군만두를 먹었어", "군만두가 맛있어")
+        if p.wrong != "군만두를"
+    ]
+
+    # 3) Active LLM receives unmutated text (only filler stripped) and gets confusion_pairs as hints
+    seen_prompt: list[str] = []
+
+    def claude_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompt.append(body["messages"][0]["content"])
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"polished_text": "내 컴퓨터 좀 볼래?\n너 컴퓨터? 뭐야?"},
+                            ensure_ascii=False,
+                        ),
+                    }
+                ]
+            },
+        )
+
+    settings = SikiSettings(
+        data_dir=tmp_path,
+        anthropic_api_key="sk-ant-test",
+        stt_polish_enabled=True,
+        stt_polish_backend="anthropic",
+    )
+    polisher = TranscriptPolisher(settings, http_transport=httpx.MockTransport(claude_handler))
+    res = await polisher.polish_episode(
+        "내 컴퓨터 좀 볼래?\n너 컴퓨터? 뭐야?",
+        confusion_pairs=[("뭐", "여보"), ("족발", "즉발")],
+    )
+    assert "너 컴퓨터? 뭐야?" in seen_prompt[0]
+    assert "여보야" not in seen_prompt[0]
+    assert "뭐→여보" not in seen_prompt[0]
+    assert "여보야" not in res
