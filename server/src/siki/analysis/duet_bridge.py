@@ -11,7 +11,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from siki.analysis.engine import VALID_HANDOFF_TOPICS, infer_handoff_topic
+from siki.analysis.engine import resolve_handoff_topic
+from siki.analysis.locale_guidance import duet_locale_lines
 from siki.config import SikiSettings
 from siki.domain.models import ActionTier, AgentHandoffEnvelope, ApprovalState
 
@@ -151,12 +152,7 @@ class ClaudeDuetMacBridge:
     def resolve_channel(self, handoff: AgentHandoffEnvelope) -> tuple[str, str]:
         """Resolve `(topic, target_channel)` from handoff metadata and configured channel routes."""
         default_channel = self.settings.duet_bridge_channel.strip().lstrip("#") or "siki"
-        raw_topic = str(handoff.structured_payload.get("topic", "")).strip().lower()
-        topic = (
-            raw_topic
-            if raw_topic in VALID_HANDOFF_TOPICS
-            else infer_handoff_topic(handoff.source_excerpt, handoff.instruction)
-        )
+        topic = resolve_handoff_topic(handoff)
         routes = parse_channel_routes(self.settings.duet_bridge_channel_routes)
         target_channel = routes.get(topic) or routes.get("default") or default_channel
         return topic, target_channel
@@ -175,6 +171,8 @@ class ClaudeDuetMacBridge:
         topic_label = _TOPIC_LABELS.get(final_topic, _TOPIC_LABELS["general"])
         excerpt = handoff.source_excerpt.strip().replace("\n", " ")
         instruction = handoff.instruction.strip()
+        locale_lines = duet_locale_lines(self.settings, final_topic)
+        locale_block = ("\n".join(locale_lines) + "\n") if locale_lines else ""
 
         mem_ctx = handoff.structured_payload.get("memory_context")
         ctx_lines: list[str] = []
@@ -218,7 +216,8 @@ class ClaudeDuetMacBridge:
                 f"사용자가 Android 앱에서 원탭 승인한 실행 건이야.\n"
                 f"{context_block}"
                 f"• 요청: {instruction}\n"
-                f"• 발화 원문: \"{excerpt}\"\n\n"
+                f"• 발화 원문: \"{excerpt}\"\n"
+                f"{locale_block}\n"
                 f"{commit_guidance}\n"
                 f"Siki MCP `claim_approved_handoff(handoff_id=\"{handoff.handoff_id}\")`로 수령한 뒤 "
                 f"처리하거나 필요한 다음 안내를 여기 {channel_tag}에 바로 답해 줘."
@@ -242,7 +241,8 @@ class ClaudeDuetMacBridge:
                 f"대화 중에 방금 궁금해한 내용이 잡혔어.\n"
                 f"{recent_block}"
                 f"• 방금 발화: \"{excerpt}\"\n"
-                f"• 요청: {instruction}\n\n"
+                f"• 요청: {instruction}\n"
+                f"{locale_block}\n"
                 f"예약·결제·발송 같은 실세계 실행은 절대 하지 말고, 핵심 답변만 2~4줄로 빠르게 "
                 f"여기 {channel_tag}에 바로 알려 줘. 정리가 끝나면 Siki MCP "
                 f"`report_prep_result(handoff_id=\"{handoff.handoff_id}\", result_summary=...)`로 저장해 줘."
@@ -253,7 +253,8 @@ class ClaudeDuetMacBridge:
             f"방금 녹음에서 먼저 조사해 두면 좋을 내용이 잡혔어.\n"
             f"{context_block}"
             f"• 요청: {instruction}\n"
-            f"• 발화 원문: \"{excerpt}\"\n\n"
+            f"• 발화 원문: \"{excerpt}\"\n"
+            f"{locale_block}\n"
             f"{continuity_guidance}\n"
             f"예약·결제·발송 같은 실세계 실행은 절대 하지 말고, 바로 조사해서 핵심 후보/정리를 "
             f"여기 {channel_tag}에 먼저 알려 줘. 정리가 끝나면 Siki MCP "

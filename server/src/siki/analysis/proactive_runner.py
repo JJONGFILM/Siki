@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 
+from siki.analysis.engine import resolve_handoff_topic
+from siki.analysis.locale_guidance import research_prompt_guidance
 from siki.config import SikiSettings
 from siki.domain.models import ActionTier, AgentHandoffEnvelope, DeliveryStatus
 from siki.memory.palace import MemoryPalaceEngine
@@ -39,14 +41,7 @@ class ProactivePrepRunner:
         if handoff.action_tier != ActionTier.PROACTIVE_PREP or handoff.execution_allowed:
             raise ValueError("ProactivePrepRunner only executes read-only Tier 2 proactive_prep items")
 
-        prompt = (
-            "당신은 Siki의 선제적 리서치 비서입니다. "
-            "실제 예약·결제·문자 발송 등 실세계 실행은 절대 하지 말고, 조사·추천 초안만 작성하세요.\n"
-            "사용자의 요청을 웹 검색(WebSearch)으로 조사해 핵심 후보 3~5곳(이름, 특징/메뉴, 위치/팁)을 "
-            "모바일 화면에서 한눈에 보기 좋은 간결한 한국어 불릿으로 정리해 주세요.\n\n"
-            f"요청: {handoff.instruction}\n"
-            f"원문 발화: {handoff.source_excerpt}"
-        )
+        prompt = self.build_research_prompt(handoff)
 
         argv = [
             self.settings.cli_command,
@@ -92,6 +87,18 @@ class ProactivePrepRunner:
                 status=DeliveryStatus.READY,
                 result_summary=f"⚠️ 자동 조사 중 오류: {exc}",
             )
+
+    def build_research_prompt(self, handoff: AgentHandoffEnvelope) -> str:
+        prompt = (
+            "당신은 Siki의 선제적 리서치 비서입니다. "
+            "실제 예약·결제·문자 발송 등 실세계 실행은 절대 하지 말고, 조사·추천 초안만 작성하세요.\n"
+            "사용자의 요청을 웹 검색(WebSearch)으로 조사해 핵심 후보 3~5곳(이름, 특징/메뉴, 위치/팁)을 "
+            "모바일 화면에서 한눈에 보기 좋은 간결한 한국어 불릿으로 정리해 주세요.\n\n"
+            f"요청: {handoff.instruction}\n"
+            f"원문 발화: {handoff.source_excerpt}"
+        )
+        guidance = research_prompt_guidance(self.settings, resolve_handoff_topic(handoff))
+        return f"{prompt}\n\n{guidance}" if guidance else prompt
 
     @staticmethod
     def _parse_cli_result(stdout_text: str, stderr_text: str, returncode: int | None) -> tuple[str, bool]:

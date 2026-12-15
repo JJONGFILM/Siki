@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import httpx
 
+from siki.analysis.locale_guidance import analysis_prompt_rule
 from siki.config import SikiSettings
 from siki.domain.models import (
     ActionTier,
@@ -116,6 +117,14 @@ def infer_handoff_topic(text: str, instruction: str = "") -> str:
         if pattern.search(combined):
             return topic
     return "general"
+
+
+def resolve_handoff_topic(handoff: AgentHandoffEnvelope) -> str:
+    """Use the payload `topic` when valid, otherwise infer it from the excerpt and instruction."""
+    raw_topic = str(handoff.structured_payload.get("topic", "")).strip().lower()
+    if raw_topic in VALID_HANDOFF_TOPICS:
+        return raw_topic
+    return infer_handoff_topic(handoff.source_excerpt, handoff.instruction)
 
 
 def extract_json_object(raw: str) -> dict:
@@ -236,7 +245,7 @@ class AnalysisEngine:
         return "\n".join(parts)
 
     def _build_system_prompt(self) -> str:
-        return (
+        prompt = (
             "당신은 한국어 일상 대화 분석기 Siki입니다. 반드시 JSON 객체 하나만 출력하세요. "
             "키: episode_title(짧은 한국어 주제명, 2~20자), summary(문자열), entities(문자열 배열), "
             "facts([{kind: fact|decision|preference|open_question, "
@@ -263,6 +272,8 @@ class AnalysisEngine:
             "실제 예약·결제·주문·문자/이메일 발송·타인 초대처럼 명확한 실세계 실행 요청은 "
             "반드시 commit_action(예약/주문/결제는 target_agent=pickle)으로 분류하세요."
         )
+        locale_rule = analysis_prompt_rule(self.settings)
+        return f"{prompt} {locale_rule}" if locale_rule else prompt
 
     def _parse_structured_output(
         self,

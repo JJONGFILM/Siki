@@ -73,6 +73,11 @@ class SikiSettings(BaseSettings):
     cli_model: str = "haiku"
     proactive_auto_run: bool = True
 
+    # User locale for research/shopping handoffs (empty user_country disables locale guidance)
+    user_country: str = "대한민국"
+    user_currency: str = "원(KRW)"
+    shopping_sites: str = "쿠팡, 네이버 쇼핑, 11번가"
+
     # Optional secret token protecting Remote HTTPS MCP (e.g., Claude Duet via Cloudflare Tunnel)
     mcp_token: str = ""
 
