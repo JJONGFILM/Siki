@@ -249,6 +249,8 @@ async def test_anthropic_claude_polisher_handles_fenced_json_and_episode_model_o
         assert str(request.url) == "https://api.anthropic.com/v1/messages"
         assert request.headers.get("x-api-key") == "sk-ant-test"
         body = json.loads(request.content.decode("utf-8"))
+        # Claude 5.x rejects deprecated `temperature` parameter with HTTP 400
+        assert "temperature" not in body
         seen_models.append(body["model"])
         user_txt = body["messages"][0]["content"]
         if "다듬을 segments 배열" in user_txt:
@@ -282,11 +284,11 @@ async def test_anthropic_claude_polisher_handles_fenced_json_and_episode_model_o
         anthropic_api_key="sk-ant-test",
         stt_polish_enabled=True,
         stt_polish_backend="auto",
-        stt_polish_model="claude-haiku-4-5",
-        stt_episode_polish_model="claude-sonnet-4-6",
+        stt_polish_model="claude-haiku-5-5",
+        stt_episode_polish_model="claude-sonnet-5-5",
     )
     polisher = TranscriptPolisher(settings, http_transport=httpx.MockTransport(claude_handler))
-    assert polisher.backend_name == "anthropic:claude-haiku-4-5"
+    assert polisher.backend_name == "anthropic:claude-haiku-5-5"
 
     seg = TranscriptSegment(
         speaker_id="self",
@@ -300,14 +302,14 @@ async def test_anthropic_claude_polisher_handles_fenced_json_and_episode_model_o
         confusion_pairs=[("중국반", "중급반"), ("제프", "Jev")],
         palace_terms=["Jev", "Claude Duet"],
     )
-    assert out.backend == "anthropic:claude-haiku-4-5"
+    assert out.backend == "anthropic:claude-haiku-5-5"
     assert "Jev" in out.polished_text and "중급반" in out.polished_text
 
     ep_out = await polisher.polish_episode("어... 내일 중국반 수업 끝나고 제프랑 듀엣 연동 점검하자.")
     assert "Jev" in ep_out and "Claude Duet" in ep_out
-    assert seen_models == ["claude-haiku-4-5", "claude-sonnet-4-6"]
+    assert seen_models == ["claude-haiku-5-5", "claude-sonnet-5-5"]
 
-    # Without Anthropic key (default claude-haiku-4-5 model), auto mode must NOT fall back to Gemini 3.x
+    # Without Anthropic key (default claude-haiku-5-5 model), auto mode must NOT fall back to Gemini 3.x
     no_claude = SikiSettings(
         data_dir=tmp_path,
         gemini_api_key="test-gemini-key",

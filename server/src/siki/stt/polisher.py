@@ -106,7 +106,7 @@ class TranscriptPolisher:
 
     ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
     ANTHROPIC_VERSION = "2023-06-01"
-    DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5"
+    DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
     GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
     def __init__(
@@ -333,7 +333,6 @@ class TranscriptPolisher:
             payload = {
                 "model": model,
                 "max_tokens": 2048 if for_episode else 768,
-                "temperature": 0.0,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
