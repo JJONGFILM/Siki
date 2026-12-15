@@ -115,6 +115,13 @@ public struct MemoryRoomDetail: Codable, Equatable, Sendable {
     public let episodes: [EpisodeItem]
 }
 
+public struct EpisodeDetail: Codable, Equatable, Sendable {
+    public let episode: EpisodeItem
+    public let room: MemoryRoomItem?
+    public let transcripts: [TranscriptItemModel]
+    public let facts: [MemoryFactItem]
+}
+
 public struct FlushEpisodesResponse: Codable, Equatable, Sendable {
     public let finalizedCount: Int
 
@@ -198,12 +205,15 @@ private struct TranscriptsEnvelope: Codable {
 
 public enum SikiPalaceClientError: LocalizedError {
     case invalidURL
+    case audioExpired
     case httpError(Int, String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
             return "잘못된 서버 주소입니다."
+        case .audioExpired:
+            return "보관 기간(7일)이 지나 원본 녹음 파일이 삭제되었습니다."
         case let .httpError(code, body):
             return "서버 응답 오류 (HTTP \(code)): \(body.prefix(120))"
         }
@@ -229,6 +239,10 @@ public struct SikiMemoryPalaceClient: Sendable {
 
     public static func decodeEpisodes(from data: Data) throws -> [EpisodeRow] {
         try JSONDecoder().decode(EpisodesEnvelope.self, from: data).items
+    }
+
+    public static func decodeEpisodeDetail(from data: Data) throws -> EpisodeDetail {
+        try JSONDecoder().decode(EpisodeDetail.self, from: data)
     }
 
     public static func decodeTranscripts(from data: Data) throws -> [TranscriptRow] {
@@ -311,6 +325,25 @@ public struct SikiMemoryPalaceClient: Sendable {
         let body = try JSONSerialization.data(withJSONObject: ["force": true])
         let data = try await send(url: url, method: "POST", body: body)
         return try JSONDecoder().decode(FlushEpisodesResponse.self, from: data).finalizedCount
+    }
+
+    public func fetchEpisodeDetail(episodeId: String) async throws -> EpisodeDetail {
+        guard let url = URL(string: "\(baseUrl)/v1/episodes/\(episodeId)") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        let data = try await send(url: url, method: "GET")
+        return try Self.decodeEpisodeDetail(from: data)
+    }
+
+    public func downloadChunkAudio(chunkId: String) async throws -> Data {
+        guard let url = URL(string: "\(baseUrl)/v1/chunks/\(chunkId)/audio") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        do {
+            return try await send(url: url, method: "GET")
+        } catch let SikiPalaceClientError.httpError(code, _) where code == 404 {
+            throw SikiPalaceClientError.audioExpired
+        }
     }
 
     public func fetchTranscripts(query: String? = nil, limit: Int = 25) async throws -> [TranscriptRow] {

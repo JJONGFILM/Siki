@@ -156,6 +156,43 @@ struct SikiDesktopSelfTestMain {
         assertEqual(decodedEpisodes[0].episode.transcriptIds.count, 2, "decode_episode_chunks")
         assertEqual(decodedEpisodes[0].episode.continuityAction, "continue", "decode_episode_continuity")
 
+        let epDetailJson = """
+        {
+          "episode": {
+            "episode_id": "ep_2",
+            "session_id": "sess_1",
+            "status": "finalized",
+            "title": "제주도 변경",
+            "topic_bucket": "travel",
+            "room_id": "rm_1",
+            "continuity_action": "continue",
+            "transcript_ids": ["tr_1"],
+            "combined_text": "도쿄 대신 제주도로 바꾸자",
+            "summary": "제주도 여행 결정",
+            "entities": ["제주도"],
+            "has_self_speech": true,
+            "started_at": "2026-12-15T00:50:00Z",
+            "ended_at": "2026-12-15T00:55:00Z"
+          },
+          "room": null,
+          "transcripts": [
+            {
+              "transcript_id": "tr_1",
+              "chunk_id": "chk_1",
+              "kind": "monologue",
+              "stt_engine": "gemini",
+              "full_text": "도쿄 대신 제주도로 바꾸자",
+              "has_self_speech": true,
+              "created_at": "2026-12-15T00:50:00Z"
+            }
+          ],
+          "facts": []
+        }
+        """.data(using: .utf8)!
+        let decodedEpDetail = try SikiMemoryPalaceClient.decodeEpisodeDetail(from: epDetailJson)
+        assertEqual(decodedEpDetail.transcripts.count, 1, "decode_ep_detail_transcripts")
+        assertEqual(decodedEpDetail.transcripts[0].chunkId, "chk_1", "decode_ep_detail_chunk_id")
+
         print("PASS: All SikiDesktopCore self-tests passed (5/5 groups).")
     }
 }

@@ -1,3 +1,4 @@
+import AVFoundation
 import SikiDesktopCore
 import SwiftUI
 
@@ -64,6 +65,17 @@ private func shortTimestamp(_ iso: String) -> String {
 }
 
 @MainActor
+private final class SikiAudioPlayerDelegateProxy: NSObject, AVAudioPlayerDelegate {
+    var onFinished: (() -> Void)?
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.onFinished?()
+        }
+    }
+}
+
+@MainActor
 final class SikiMemoryPalaceViewModel: ObservableObject {
     @Published var subMode: PalaceSubMode = .rooms
     @Published var searchQuery: String = ""
@@ -85,8 +97,19 @@ final class SikiMemoryPalaceViewModel: ObservableObject {
     @Published var editingRoomTitle: String = ""
     @Published var isEditingTitle: Bool = false
     @Published var expandedEpisodeIds: Set<String> = []
+    @Published var episodeDetails: [String: EpisodeDetail] = [:]
     @Published var editingTranscriptId: String?
     @Published var editingTranscriptText: String = ""
+
+    @Published var playingChunkId: String?
+    @Published var loadingAudioChunkId: String?
+    @Published var playingEpisodeId: String?
+
+    private var audioPlayer: AVAudioPlayer?
+    private let playerDelegate = SikiAudioPlayerDelegateProxy()
+    private var tempAudioURL: URL?
+    private var queuedEpisodeChunks: [String] = []
+    private var activeAudioClient: SikiMemoryPalaceClient?
 
     func loadAll(client: SikiMemoryPalaceClient) async {
         isLoading = true
@@ -218,6 +241,128 @@ final class SikiMemoryPalaceViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             if self?.toastMessage == message { self?.toastMessage = nil }
         }
+    }
+
+    func toggleEpisodeExpansion(client: SikiMemoryPalaceClient, episodeId: String) async {
+        if expandedEpisodeIds.contains(episodeId) {
+            expandedEpisodeIds.remove(episodeId)
+            return
+        }
+        expandedEpisodeIds.insert(episodeId)
+        if episodeDetails[episodeId] == nil {
+            if let detail = try? await client.fetchEpisodeDetail(episodeId: episodeId) {
+                episodeDetails[episodeId] = detail
+            }
+        }
+    }
+
+    func stopAudio() {
+        audioPlayer?.stop()
+        audioPlayer = nil
+        playingChunkId = nil
+        loadingAudioChunkId = nil
+        playingEpisodeId = nil
+        queuedEpisodeChunks = []
+        if let url = tempAudioURL {
+            try? FileManager.default.removeItem(at: url)
+            tempAudioURL = nil
+        }
+    }
+
+    func togglePlayChunk(client: SikiMemoryPalaceClient, chunkId: String) async {
+        if playingChunkId == chunkId && playingEpisodeId == nil {
+            stopAudio()
+            return
+        }
+        stopAudio()
+        activeAudioClient = client
+        await startSingleChunk(client: client, chunkId: chunkId)
+    }
+
+    func togglePlayEpisode(client: SikiMemoryPalaceClient, episodeId: String) async {
+        if playingEpisodeId == episodeId {
+            stopAudio()
+            return
+        }
+        stopAudio()
+        activeAudioClient = client
+        var detail = episodeDetails[episodeId]
+        if detail == nil {
+            detail = try? await client.fetchEpisodeDetail(episodeId: episodeId)
+            if let detail { episodeDetails[episodeId] = detail }
+        }
+        let chunkIds = detail?.transcripts.map(\.chunkId) ?? []
+        guard !chunkIds.isEmpty else {
+            showToast("재생할 녹음 조각을 찾지 못했어요.")
+            return
+        }
+        playingEpisodeId = episodeId
+        queuedEpisodeChunks = Array(chunkIds.dropFirst())
+        await startSingleChunk(client: client, chunkId: chunkIds[0])
+    }
+
+    private func startSingleChunk(client: SikiMemoryPalaceClient, chunkId: String) async {
+        loadingAudioChunkId = chunkId
+        errorMessage = nil
+        defer {
+            if loadingAudioChunkId == chunkId {
+                loadingAudioChunkId = nil
+            }
+        }
+
+        do {
+            let data = try await client.downloadChunkAudio(chunkId: chunkId)
+            let ext = Self.sniffAudioExtension(data)
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("siki-play-\(chunkId)-\(UUID().uuidString.prefix(6)).\(ext)")
+            try data.write(to: tmp, options: .atomic)
+            if let old = tempAudioURL {
+                try? FileManager.default.removeItem(at: old)
+            }
+            tempAudioURL = tmp
+
+            let player = try AVAudioPlayer(contentsOf: tmp)
+            playerDelegate.onFinished = { [weak self] in
+                guard let self else { return }
+                if let nextChunk = self.queuedEpisodeChunks.first, let activeClient = self.activeAudioClient {
+                    self.queuedEpisodeChunks.removeFirst()
+                    Task { await self.startSingleChunk(client: activeClient, chunkId: nextChunk) }
+                } else {
+                    self.stopAudio()
+                }
+            }
+            player.delegate = playerDelegate
+            player.prepareToPlay()
+            guard player.play() else {
+                stopAudio()
+                errorMessage = "오디오 재생을 시작하지 못했습니다."
+                return
+            }
+            audioPlayer = player
+            playingChunkId = chunkId
+        } catch {
+            let hadEpisode = playingEpisodeId != nil
+            stopAudio()
+            if hadEpisode {
+                showToast(error.localizedDescription)
+            } else {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private static func sniffAudioExtension(_ data: Data) -> String {
+        let prefix = [UInt8](data.prefix(12))
+        if prefix.count >= 4, prefix[0] == 0x52, prefix[1] == 0x49, prefix[2] == 0x46, prefix[3] == 0x46 {
+            return "wav"
+        }
+        if prefix.count >= 8, prefix[4] == 0x66, prefix[5] == 0x74, prefix[6] == 0x79, prefix[7] == 0x70 {
+            return "m4a"
+        }
+        if prefix.count >= 4, prefix[0] == 0x4F, prefix[1] == 0x67, prefix[2] == 0x67, prefix[3] == 0x53 {
+            return "ogg"
+        }
+        return "m4a"
     }
 }
 
@@ -780,26 +925,95 @@ struct SikiMemoryPalaceView: View {
                     .lineSpacing(2)
             }
 
-            Button(expanded ? "원문 접기" : "전체 대화 원문 보기") {
-                if expanded {
-                    vm.expandedEpisodeIds.remove(ep.episodeId)
-                } else {
-                    vm.expandedEpisodeIds.insert(ep.episodeId)
+            HStack(spacing: 10) {
+                Button(expanded ? "원문 접기" : "전체 대화 원문 보기") {
+                    Task {
+                        await vm.toggleEpisodeExpansion(
+                            client: manager.palaceClient,
+                            episodeId: ep.episodeId
+                        )
+                    }
                 }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(SikiColor.slate)
+
+                let isPlayingEp = vm.playingEpisodeId == ep.episodeId
+                Button {
+                    Task {
+                        await vm.togglePlayEpisode(
+                            client: manager.palaceClient,
+                            episodeId: ep.episodeId
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: isPlayingEp ? "stop.fill" : "play.fill")
+                            .font(.system(size: 9.5))
+                        Text(isPlayingEp ? "재생 정지" : "전체 이어 듣기")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(isPlayingEp ? Color.white : SikiColor.vermilion)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(isPlayingEp ? SikiColor.vermilion : SikiColor.vermilionSoft)
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(SikiColor.slate)
 
             if expanded {
-                Text(ep.combinedText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(SikiColor.ink)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(SikiColor.paper)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .textSelection(.enabled)
+                if let detail = vm.episodeDetails[ep.episodeId], !detail.transcripts.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(detail.transcripts) { tr in
+                            let playingThis = vm.playingChunkId == tr.chunkId
+                            let loadingThis = vm.loadingAudioChunkId == tr.chunkId
+                            HStack(alignment: .top, spacing: 8) {
+                                Button {
+                                    Task {
+                                        await vm.togglePlayChunk(
+                                            client: manager.palaceClient,
+                                            chunkId: tr.chunkId
+                                        )
+                                    }
+                                } label: {
+                                    Image(
+                                        systemName: loadingThis
+                                            ? "ellipsis"
+                                            : (playingThis ? "stop.circle.fill" : "play.circle.fill")
+                                    )
+                                    .font(.system(size: 16))
+                                    .foregroundStyle(playingThis ? SikiColor.vermilion : SikiColor.slate)
+                                }
+                                .buttonStyle(.plain)
+                                .help(playingThis ? "정지" : "이 조각 녹음 듣기")
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(tr.fullText)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(SikiColor.ink)
+                                        .textSelection(.enabled)
+                                    Text("\(tr.hasSelfSpeech ? "내 목소리" : "주변/타인") · \(shortTimestamp(tr.createdAt))")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(SikiColor.inkMuted)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(8)
+                            .background(playingThis ? SikiColor.vermilionSoft.opacity(0.6) : SikiColor.paper)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                } else {
+                    Text(ep.combinedText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SikiColor.ink)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(SikiColor.paper)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .textSelection(.enabled)
+                }
             }
         }
     }
@@ -908,7 +1122,36 @@ struct SikiMemoryPalaceView: View {
                                 .foregroundStyle(SikiColor.ink)
                                 .textSelection(.enabled)
 
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
+                                let isPlaying = vm.playingChunkId == tr.chunkId
+                                let isLoadingAudio = vm.loadingAudioChunkId == tr.chunkId
+                                Button {
+                                    Task {
+                                        await vm.togglePlayChunk(
+                                            client: manager.palaceClient,
+                                            chunkId: tr.chunkId
+                                        )
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(
+                                            systemName: isLoadingAudio
+                                                ? "ellipsis"
+                                                : (isPlaying ? "stop.fill" : "play.fill")
+                                        )
+                                        .font(.system(size: 9.5))
+                                        Text(isLoadingAudio ? "불러오는 중" : (isPlaying ? "정지" : "녹음 듣기"))
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .foregroundStyle(isPlaying ? Color.white : SikiColor.vermilion)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(isPlaying ? SikiColor.vermilion : SikiColor.vermilionSoft)
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isLoadingAudio)
+
                                 Button("고치기") {
                                     vm.editingTranscriptId = tr.transcriptId
                                     vm.editingTranscriptText = tr.fullText
