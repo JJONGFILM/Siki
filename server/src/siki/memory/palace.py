@@ -530,37 +530,71 @@ class MemoryPalaceEngine:
         *,
         continuity_action: ContinuityAction,
     ) -> FinalizedEpisodeResult:
-        # Pre-load existing room context if this episode already belongs to a room (e.g. CONTINUE)
+        # 1) Pre-route against existing Memory Rooms BEFORE Stage 2 polish & analysis
+        #    so returning topics (even days later) benefit from existing room memory!
         existing_room = self.db.get_memory_room(episode.room_id) if episode.room_id else None
-        pre_context = (
+        pre_route = None
+        if existing_room is None:
+            candidates = self.db.list_memory_rooms(limit=30)
+            if candidates:
+                pre_route = await self.decision_gate.route_topic(
+                    episode_title=episode.title,
+                    episode_summary=episode.combined_text[:200],
+                    entities=episode.entities,
+                    combined_text=episode.combined_text,
+                    candidate_rooms=candidates,
+                )
+                if pre_route.matched_room_id:
+                    existing_room = self.db.get_memory_room(pre_route.matched_room_id)
+
+        mem_terms = self.db.list_speech_memory_terms(limit=50)
+        entity_profiles: list[str] = []
+        for t in mem_terms:
+            meta = [p for p in (t.category, t.description) if p]
+            if t.aliases:
+                meta.append(f"별명: {', '.join(t.aliases[:4])}")
+            if meta:
+                entity_profiles.append(f"{t.term} ({' · '.join(meta)})")
+
+        pre_context: dict[str, object] | None = (
             self.build_room_context_pack(existing_room, episode=episode, continuity_action=continuity_action)
             if existing_room
             else None
         )
+        if entity_profiles:
+            if pre_context is None:
+                pre_context = {"personal_glossary": entity_profiles[:25]}
+            else:
+                pre_context["personal_glossary"] = entity_profiles[:25]
 
-        # Speakly-style Stage 2 holistic Episode polish (uses BOTH before & after context across all chunks!)
+        # Speakly-style Stage 2 holistic polish (before & after context + room memory + glossary)
         polished_text = episode.combined_text
         if self.polisher is not None and self.settings.stt_polish_enabled:
-            mem_terms = self.db.list_speech_memory_terms(limit=30)
             confusion_pairs = [
                 (wrong, t.term)
                 for t in mem_terms
                 for wrong in t.confused_forms
                 if wrong and t.term and wrong != t.term
             ]
-            palace_vocab = [t.term for t in mem_terms]
+            palace_vocab = [
+                *[t.term for t in mem_terms],
+                *[a for t in mem_terms for a in t.aliases if a],
+            ]
+            room_ctx_parts: list[str] = []
             if existing_room:
                 palace_vocab.extend([existing_room.title, *existing_room.keywords])
-            room_ctx_str = (
-                f"{existing_room.title}: {existing_room.living_summary}"
-                if existing_room
-                else ""
-            )
+                room_ctx_parts.append(f"{existing_room.title}: {existing_room.living_summary}")
+                active_facts = pre_context.get("active_facts") if pre_context else None
+                if isinstance(active_facts, list) and active_facts:
+                    room_ctx_parts.append(
+                        "기존 핵심 기억: " + " / ".join(str(x) for x in active_facts[:5])
+                    )
             polished_text = await self.polisher.polish_episode(
                 episode.combined_text,
-                room_context=room_ctx_str,
+                room_context="\n".join(room_ctx_parts),
                 confusion_pairs=confusion_pairs,
                 palace_terms=palace_vocab,
+                entity_profiles=entity_profiles,
             )
 
         composite = self._build_composite_transcript(episode, transcripts)
@@ -577,28 +611,34 @@ class MemoryPalaceEngine:
         room = existing_room
         if room is None:
             candidates = self.db.list_memory_rooms(limit=30)
-            route = await self.decision_gate.route_topic(
-                episode_title=analysis_out.episode_title or episode.title,
-                episode_summary=analysis_out.context.summary,
-                entities=analysis_out.context.entities,
-                combined_text=episode.combined_text,
-                candidate_rooms=candidates,
-            )
-            if route.matched_room_id:
+            route = pre_route
+            if route is None or (candidates and analysis_out.context.entities):
+                route = await self.decision_gate.route_topic(
+                    episode_title=analysis_out.episode_title or episode.title,
+                    episode_summary=analysis_out.context.summary,
+                    entities=analysis_out.context.entities,
+                    combined_text=polished_text or episode.combined_text,
+                    candidate_rooms=candidates,
+                )
+            if route and route.matched_room_id:
                 room = self.db.get_memory_room(route.matched_room_id)
             if room is None:
                 fallback_domain = infer_palace_domain(
-                    episode.combined_text,
+                    polished_text or episode.combined_text,
                     analysis_out.context.entities,
                 )
                 room = self._create_new_room(
-                    title=route.suggested_room_title or analysis_out.episode_title or "일반 메모",
-                    domain=route.suggested_domain or fallback_domain,
+                    title=(
+                        (route.suggested_room_title if route else "")
+                        or analysis_out.episode_title
+                        or "일반 메모"
+                    ),
+                    domain=(route.suggested_domain if route else "") or fallback_domain,
                     summary=analysis_out.context.summary,
                     keywords=self._merge_keywords(
                         [],
                         analysis_out.context.entities,
-                        episode.combined_text,
+                        polished_text or episode.combined_text,
                     ),
                 )
 

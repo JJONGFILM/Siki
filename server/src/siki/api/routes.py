@@ -51,6 +51,28 @@ class CalibrateTranscriptRequest(BaseModel):
     is_self_confirmed: bool | None = None
 
 
+class UpsertGlossaryTermRequest(BaseModel):
+    term: str = Field(min_length=1, max_length=60)
+    category: str = Field(default="", max_length=30)
+    description: str = Field(default="", max_length=120)
+    aliases: list[str] = Field(default_factory=list)
+    confused_forms: list[str] = Field(default_factory=list)
+
+
+class UpdateEpisodeRequest(BaseModel):
+    title: str | None = None
+    summary: str | None = None
+    polished_text: str | None = None
+    learn_from_edits: bool = True
+
+
+class UpdateMemoryFactRequest(BaseModel):
+    content: str | None = None
+    kind: str | None = None
+    fact_key: str | None = None
+    learn_from_edits: bool = True
+
+
 class UpdateMemoryRoomRequest(BaseModel):
     title: str | None = None
     domain: str | None = None
@@ -474,10 +496,10 @@ async def push_handoff_to_duet_now(request: Request, handoff_id: str) -> dict[st
 
 
 @router.get("/v1/memory/speech", dependencies=[Depends(require_api_key)])
-async def get_speech_memory_status(request: Request, limit: int = 30) -> dict[str, object]:
-    """Return learned adaptive speech memory terms and Week-1 calibration progress."""
+async def get_speech_memory_status(request: Request, limit: int = 50) -> dict[str, object]:
+    """Return learned adaptive speech memory terms, personal glossary, and calibration progress."""
     db = request.app.state.db
-    terms = db.list_speech_memory_terms(limit=max(1, min(limit, 100)))
+    terms = db.list_speech_memory_terms(limit=max(1, min(limit, 150)))
     corrections = db.list_corrections(limit=200)
     self_profile = db.get_self_voice_profile()
     return {
@@ -487,6 +509,33 @@ async def get_speech_memory_status(request: Request, limit: int = 30) -> dict[st
         "self_voice_enrolled": self_profile is not None,
         "self_voice_seconds": self_profile.sample_duration_seconds if self_profile else 0.0,
     }
+
+
+@router.post("/v1/memory/speech/terms", dependencies=[Depends(require_api_key)])
+async def upsert_glossary_term_route(
+    request: Request,
+    body: UpsertGlossaryTermRequest,
+) -> dict[str, object]:
+    """Register or update a personal proper noun / person entry for STT & AI polishing."""
+    clean_term = body.term.strip()
+    if not clean_term:
+        raise HTTPException(status_code=400, detail="term must not be empty")
+    saved = request.app.state.db.upsert_glossary_term(
+        clean_term,
+        category=body.category,
+        description=body.description,
+        aliases=body.aliases,
+        confused_forms=body.confused_forms,
+    )
+    return saved.model_dump(mode="json")
+
+
+@router.delete("/v1/memory/speech/terms/{term}", dependencies=[Depends(require_api_key)])
+async def delete_glossary_term_route(request: Request, term: str) -> dict[str, object]:
+    deleted = request.app.state.db.delete_speech_term(term)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Speech memory term not found")
+    return {"deleted": True, "term": term}
 
 
 @router.post(
@@ -718,6 +767,66 @@ async def get_episode_detail(request: Request, episode_id: str) -> dict[str, obj
     }
 
 
+@router.patch("/v1/episodes/{episode_id}", dependencies=[Depends(require_api_key)])
+async def update_episode_route(
+    request: Request,
+    episode_id: str,
+    body: UpdateEpisodeRequest,
+) -> dict[str, object]:
+    """Edit Memory Palace episode title/summary/polished text and auto-learn vocabulary from diffs."""
+    db = request.app.state.db
+    ep = db.get_episode(episode_id)
+    if not ep:
+        raise HTTPException(status_code=404, detail="Episode not found")
+
+    learned_pairs: list[dict[str, str]] = []
+    new_polished = ep.polished_text
+    if body.polished_text is not None:
+        new_polished = body.polished_text.strip()
+        base_text = (ep.polished_text or ep.combined_text).strip()
+        if body.learn_from_edits and base_text and new_polished and base_text != new_polished:
+            pairs = extract_correction_pairs(base_text, new_polished)
+            for pair in pairs:
+                db.learn_speech_term(
+                    pair.right,
+                    confused_form=pair.wrong,
+                    weight_delta=1.5,
+                    source="palace_edit",
+                )
+            learned_pairs = [{"wrong": p.wrong, "right": p.right} for p in pairs]
+            if learned_pairs:
+                first_tr_id = ep.transcript_ids[0] if ep.transcript_ids else episode_id
+                first_tr = db.get_transcript(first_tr_id) if ep.transcript_ids else None
+                db.save_correction(
+                    TranscriptCorrection(
+                        correction_id=f"cor_{uuid.uuid4().hex[:12]}",
+                        transcript_id=first_tr_id,
+                        chunk_id=first_tr.chunk_id if first_tr else episode_id,
+                        original_text=base_text,
+                        corrected_text=new_polished,
+                        diff_pairs=learned_pairs,
+                        is_self_confirmed=None,
+                    )
+                )
+
+    new_title = body.title.strip()[:60] if body.title is not None and body.title.strip() else ep.title
+    new_summary = body.summary.strip() if body.summary is not None else ep.summary
+    updated = db.save_episode(
+        ep.model_copy(
+            update={
+                "title": new_title,
+                "summary": new_summary,
+                "polished_text": new_polished,
+                "updated_at": utc_now(),
+            }
+        )
+    )
+    return {
+        "episode": updated.model_dump(mode="json"),
+        "learned_pairs": learned_pairs,
+    }
+
+
 @router.post("/v1/episodes/flush", dependencies=[Depends(require_api_key)])
 async def flush_open_episodes_route(
     request: Request,
@@ -842,6 +951,65 @@ async def search_memory_palace_route(
     limit: int = 10,
 ) -> dict[str, object]:
     return request.app.state.db.search_memory_palace(query, limit=max(1, min(limit, 50)))
+
+
+@router.patch("/v1/memory/palace/facts/{fact_id}", dependencies=[Depends(require_api_key)])
+async def update_memory_fact_route(
+    request: Request,
+    fact_id: str,
+    body: UpdateMemoryFactRequest,
+) -> dict[str, object]:
+    """Edit an accumulated Memory Palace fact and auto-learn terminology corrections from diffs."""
+    from siki.domain.models import MemoryFactKind
+
+    db = request.app.state.db
+    existing = db.get_memory_fact(fact_id)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Memory fact not found")
+
+    parsed_kind: MemoryFactKind | None = None
+    if body.kind is not None and body.kind.strip():
+        try:
+            parsed_kind = MemoryFactKind(body.kind.strip().lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid fact kind: {body.kind}") from exc
+
+    learned_pairs: list[dict[str, str]] = []
+    if body.learn_from_edits and body.content is not None:
+        new_content = body.content.strip()
+        if new_content and new_content != existing.content:
+            pairs = extract_correction_pairs(existing.content, new_content)
+            for pair in pairs:
+                db.learn_speech_term(
+                    pair.right,
+                    confused_form=pair.wrong,
+                    weight_delta=1.5,
+                    source="palace_edit",
+                )
+            learned_pairs = [{"wrong": p.wrong, "right": p.right} for p in pairs]
+
+    updated = db.update_memory_fact(
+        fact_id,
+        content=body.content,
+        kind=parsed_kind,
+        fact_key=body.fact_key,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Memory fact not found")
+
+    # Refresh parent room's living summary from active facts
+    active_facts = db.list_memory_facts(room_id=updated.room_id, include_superseded=False, limit=12)
+    non_prep = [f.content for f in active_facts if f.kind != MemoryFactKind.PREP_RESULT]
+    if non_prep:
+        db.update_memory_room_fields(
+            updated.room_id,
+            living_summary=" / ".join(dict.fromkeys(non_prep[:4]))[:480],
+        )
+
+    return {
+        "fact": updated.model_dump(mode="json"),
+        "learned_pairs": learned_pairs,
+    }
 
 
 @router.delete("/v1/memory/palace/facts/{fact_id}", dependencies=[Depends(require_api_key)])

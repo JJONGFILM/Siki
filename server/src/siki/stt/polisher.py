@@ -155,6 +155,7 @@ class TranscriptPolisher:
         recent_utterances: list[str] | None = None,
         confusion_pairs: list[tuple[str, str]] | None = None,
         palace_terms: list[str] | None = None,
+        entity_profiles: list[str] | None = None,
     ) -> PolishResult:
         """Polish a single newly transcribed chunk using recent context & personal dictionary."""
         raw_text = " ".join(s.text.strip() for s in segments if s.text.strip()).strip()
@@ -193,6 +194,7 @@ class TranscriptPolisher:
                 recent_utterances=recent_utterances or [],
                 confusion_pairs=confusion_pairs or [],
                 palace_terms=palace_terms or [],
+                entity_profiles=entity_profiles or [],
             )
             if polished_texts and len(polished_texts) == len(heur_segments):
                 final_segs: list[TranscriptSegment] = []
@@ -227,6 +229,7 @@ class TranscriptPolisher:
         room_context: str = "",
         confusion_pairs: list[tuple[str, str]] | None = None,
         palace_terms: list[str] | None = None,
+        entity_profiles: list[str] | None = None,
     ) -> str:
         """Holistic Speakly-style polish across an assembled conversation (before & after context)."""
         raw = (combined_text or "").strip()
@@ -244,28 +247,36 @@ class TranscriptPolisher:
             return heur
 
         pair_hint = (
-            ", ".join(f"{w}→{r}" for w, r in (confusion_pairs or [])[:25])
+            ", ".join(f"{w}→{r}" for w, r in (confusion_pairs or [])[:30])
             if confusion_pairs
             else ""
         )
         vocab_hint = ", ".join(list(dict.fromkeys(palace_terms or []))[:40])
+        profile_lines = [p.strip() for p in (entity_profiles or []) if p.strip()][:40]
 
         system_prompt = (
-            "당신은 Genspark Speakly 스타일의 한국어 대화 문맥 교정·다듬기 전문가입니다. "
+            "당신은 한국어 음성 전사 문맥 복원·다듬기 전문가입니다. "
             "반드시 JSON 객체 하나만 반환하세요: {\"polished_text\": \"...\"}.\n"
             "규칙:\n"
-            "1) 대화 앞뒤 전체 맥락을 보고 발음이 뭉개져 잘못 받아적힌 "
-            "동음이의어·고유명사·한영 혼용을 교정하세요.\n"
-            "   (예: 뒤 문장에서 '메구미'라고 나왔으면 앞 문장의 '매금이'도 '메구미'로 교정)\n"
-            "2) '어...', '음...', '그...' 같은 불필요한 추임새와 반복 더듬기를 제거하고, "
-            "자연스러운 한국어 띄어쓰기와 문장부호를 적용하세요.\n"
-            "3) 말하다 즉석에서 정정한 표현('도쿄... 아니 제주도로')은 의도가 자연스럽게 읽히게 정리하되, "
+            "1) [말투 절대 보존] 화자의 원래 말투(반말·존댓말·혼잣말 어투, '나'/'저')를 절대 바꾸지 마세요. "
+            "반말 문장을 존댓말('~요', '~습니다', '나→저')로 바꾸거나, "
+            "중간에 존댓말이 한 문장 섞여 있다고 나머지 반말까지 존댓말로 통일하지 마세요. "
+            "말끝이 끊긴 문장에 원문에 없는 서술어('~다녀요' 등)를 임의로 덧붙이지 마세요.\n"
+            "2) [음운·문맥 기반 적극 유추 복원] 한국어 STT는 발음이 뭉개지거나 비슷한 발음의 단어로 "
+            "잘못 받아적는 경우가 많습니다. 대화 앞뒤 전체 맥락과 [등록된 인물·고유명사 사전]을 적극 활용해, "
+            "문맥상 어색하고 발음이 유사한 오인식 단어(이름, 별명, 전문용어, 한영 혼용, 일상 어휘)를 "
+            "원래 의도한 자연스러운 한국어 표현으로 복원하세요.\n"
+            "3) '어...', '음...', '그...' 같은 불필요한 추임새와 반복 더듬기를 제거하고 "
+            "자연스러운 띄어쓰기와 문장부호를 적용하세요.\n"
+            "4) 말하다 즉석에서 정정한 표현('도쿄... 아니 제주도로')은 의도가 자연스럽게 읽히게 정리하되, "
             "화자가 말하지 않은 사실·일정·숫자는 절대 지어내거나 삭제하지 마세요.\n"
-            "4) 여러 줄 대화면 읽기 편한 단락이나 줄바꿈으로 정리하세요."
+            "5) 여러 줄 대화면 읽기 편한 단락이나 줄바꿈으로 정리하세요."
         )
         ctx_parts: list[str] = []
+        if profile_lines:
+            ctx_parts.append("[등록된 인물·고유명사 사전]\n- " + "\n- ".join(profile_lines))
         if room_context.strip():
-            ctx_parts.append(f"[관련 기억 궁전 맥락]\n{room_context.strip()[:400]}")
+            ctx_parts.append(f"[관련 기억 궁전 맥락]\n{room_context.strip()[:600]}")
         if pair_hint:
             ctx_parts.append(f"[사용자 혼동 단어 교정 사전]\n{pair_hint}")
         if vocab_hint:
@@ -290,22 +301,29 @@ class TranscriptPolisher:
         recent_utterances: list[str],
         confusion_pairs: list[tuple[str, str]],
         palace_terms: list[str],
+        entity_profiles: list[str],
     ) -> list[str] | None:
         system_prompt = (
-            "당신은 Genspark Speakly 스타일의 실시간 한국어 음성 전사 문맥 다듬기 엔진입니다. "
+            "당신은 실시간 한국어 음성 전사 문맥 복원·다듬기 엔진입니다. "
             "반드시 JSON 객체 하나만 반환하세요: {\"segments\": [\"다듬어진 문장1\", ...]}.\n"
             "규칙:\n"
             "1) 입력된 segments 배열과 정확히 같은 개수와 순서를 유지하세요.\n"
-            "2) 직전 대화 맥락·혼동 단어 사전·고유명사를 참고해 "
-            "오인식된 단어(고유명사/한영 혼용)를 바로잡으세요.\n"
-            "3) '어...', '음...', '그...' 같은 추임새와 더듬기를 제거하고 띄어쓰기·문장부호를 다듬으세요.\n"
-            "4) 화자가 실제로 말하지 않은 내용을 추가하거나 의미를 바꾸지 마세요."
+            "2) [말투 절대 보존] 화자의 원래 말투(반말·존댓말·'나'/'저')를 절대 바꾸지 마세요. "
+            "반말을 존댓말로 고치거나 없는 끝맺음 서술어를 덧붙이지 마세요.\n"
+            "3) [음운·문맥 기반 적극 유추 복원] 직전 대화 맥락·[등록된 인물·고유명사 사전]·"
+            "혼동 단어 사전을 보고, "
+            "발음이 뭉개져 문맥상 어색하게 오인식된 단어(이름·별명·한영 혼용·일상 표현)를 "
+            "발음 유사도와 문맥으로 원래 표현에 맞게 복원하세요.\n"
+            "4) '어...', '음...', '그...' 같은 추임새와 더듬기를 제거하고 띄어쓰기·문장부호를 다듬으세요.\n"
+            "5) 화자가 실제로 말하지 않은 사실을 지어내거나 핵심 내용을 삭제하지 마세요."
         )
         ctx_lines: list[str] = []
+        if entity_profiles:
+            ctx_lines.append("등록된 인물·고유명사 사전:\n- " + "\n- ".join(entity_profiles[:35]))
         if recent_utterances:
             ctx_lines.append("직전 대화 맥락:\n- " + "\n- ".join(recent_utterances[-4:]))
         if confusion_pairs:
-            pairs_str = ", ".join(f"{w}→{r}" for w, r in confusion_pairs[:25])
+            pairs_str = ", ".join(f"{w}→{r}" for w, r in confusion_pairs[:30])
             ctx_lines.append(f"사용자 교정 단어쌍: {pairs_str}")
         if palace_terms:
             ctx_lines.append(f"고유명사/주제어: {', '.join(list(dict.fromkeys(palace_terms))[:35])}")

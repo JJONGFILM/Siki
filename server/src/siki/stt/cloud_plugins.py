@@ -264,6 +264,62 @@ class GeminiTranscriber(Transcriber):
                 merged.append(seg)
         return merged
 
+    @staticmethod
+    def _parse_native_diarized_parts(parts: list[object], duration_ms: int) -> list[RawSegment]:
+        """Parse `gemini-transcribe-1` native `audioTranscription` parts with `speakerLabel`."""
+        raw_items: list[tuple[str, str]] = []
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            at = part.get("audioTranscription")
+            if not isinstance(at, dict):
+                continue
+            seg_text = sanitize_korean_text(str(at.get("text") or part.get("text") or "").strip())
+            if not seg_text:
+                continue
+            spk = str(at.get("speakerLabel") or "speaker_0").strip().replace(":", "_")
+            raw_items.append((spk, seg_text))
+
+        if not raw_items:
+            return []
+
+        total_chars = max(1, sum(len(t[1]) for t in raw_items))
+        cursor_ms = 0
+        built: list[RawSegment] = []
+        for idx, (spk, seg_text) in enumerate(raw_items):
+            if idx == len(raw_items) - 1:
+                end = max(cursor_ms + 150, duration_ms)
+            else:
+                est_dur = max(250, int(duration_ms * (len(seg_text) / total_chars)))
+                end = min(duration_ms, cursor_ms + est_dur)
+            start = min(cursor_ms, max(0, duration_ms - 150))
+            end = max(start + 150, min(duration_ms, end))
+            cursor_ms = end
+            built.append(
+                RawSegment(
+                    start_ms=start,
+                    end_ms=end,
+                    text=seg_text,
+                    speaker_id=spk,
+                    confidence=0.95,
+                )
+            )
+
+        merged: list[RawSegment] = []
+        for seg in built:
+            if merged and merged[-1].speaker_id == seg.speaker_id:
+                prev = merged[-1]
+                merged[-1] = RawSegment(
+                    start_ms=prev.start_ms,
+                    end_ms=max(prev.end_ms, seg.end_ms),
+                    text=f"{prev.text} {seg.text}".strip(),
+                    speaker_id=prev.speaker_id,
+                    confidence=prev.confidence,
+                )
+            else:
+                merged.append(seg)
+        return merged
+
     async def _call_model(
         self,
         client: httpx.AsyncClient,
@@ -274,7 +330,7 @@ class GeminiTranscriber(Transcriber):
         language: str,
         custom_vocab: list[str] | None,
         context_hints: list[str] | None = None,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, bool, list[object]]:
         diarize = self._supports_diarized_json(model_name)
         is_transcribe = self._is_dedicated_transcribe_model(model_name)
         parts: list[dict[str, object]] = [
@@ -291,7 +347,10 @@ class GeminiTranscriber(Transcriber):
         payload: dict[str, object] = {"contents": [{"parts": parts}]}
         if is_transcribe:
             lang_code = "ko-KR" if language.startswith("ko") else language
-            audio_cfg: dict[str, object] = {"languageCodes": [lang_code]}
+            audio_cfg: dict[str, object] = {
+                "languageCodes": [lang_code],
+                "diarization": True,
+            }
             if clean_vocab:
                 audio_cfg["customVocabulary"] = list(dict.fromkeys(clean_vocab))[:200]
             payload["generationConfig"] = {"audioTranscriptionConfig": audio_cfg}
@@ -339,12 +398,14 @@ class GeminiTranscriber(Transcriber):
         data = resp.json()
 
         candidates = data.get("candidates") or []
+        resp_parts: list[object] = []
         text_parts = []
         if candidates:
-            for part in candidates[0].get("content", {}).get("parts", []) or []:
+            resp_parts = candidates[0].get("content", {}).get("parts", []) or []
+            for part in resp_parts:
                 if isinstance(part, dict) and part.get("text"):
                     text_parts.append(str(part["text"]).strip())
-        return " ".join(text_parts).strip(), diarize
+        return " ".join(text_parts).strip(), diarize, resp_parts
 
     async def transcribe(
         self,
@@ -379,12 +440,13 @@ class GeminiTranscriber(Transcriber):
         used_model = self.model
         raw_out = ""
         was_diarized = False
+        resp_parts: list[object] = []
         async with httpx.AsyncClient(timeout=60.0, transport=self._http_transport) as client:
             last_exc: Exception | None = None
             for idx, model_name in enumerate(candidate_models):
                 used_model = model_name
                 try:
-                    raw_out, was_diarized = await self._call_model(
+                    raw_out, was_diarized, resp_parts = await self._call_model(
                         client,
                         model_name,
                         mime_type=mime_type,
@@ -400,7 +462,7 @@ class GeminiTranscriber(Transcriber):
                     if exc.response.status_code in (500, 502, 503, 504):
                         await asyncio.sleep(1.0)
                         try:
-                            raw_out, was_diarized = await self._call_model(
+                            raw_out, was_diarized, resp_parts = await self._call_model(
                                 client,
                                 model_name,
                                 mime_type=mime_type,
@@ -428,6 +490,8 @@ class GeminiTranscriber(Transcriber):
         segments: list[RawSegment] = []
         if was_diarized:
             segments = self._parse_diarized_turns(raw_out, duration_ms)
+        elif resp_parts:
+            segments = self._parse_native_diarized_parts(resp_parts, duration_ms)
 
         if not segments and raw_out and raw_out.strip() != "[]":
             cleaned = sanitize_korean_text(raw_out)

@@ -132,6 +132,22 @@ public struct FlushEpisodesResponse: Codable, Equatable, Sendable {
     }
 }
 
+public struct TranscriptSegmentModel: Codable, Equatable, Sendable {
+    public let speakerId: String
+    public let isSelf: Bool
+    public let startMs: Int
+    public let endMs: Int
+    public let text: String
+
+    enum CodingKeys: String, CodingKey {
+        case speakerId = "speaker_id"
+        case isSelf = "is_self"
+        case startMs = "start_ms"
+        case endMs = "end_ms"
+        case text
+    }
+}
+
 public struct TranscriptItemModel: Codable, Equatable, Identifiable, Sendable {
     public let transcriptId: String
     public let chunkId: String
@@ -139,6 +155,7 @@ public struct TranscriptItemModel: Codable, Equatable, Identifiable, Sendable {
     public let sttEngine: String
     public let fullText: String
     public let hasSelfSpeech: Bool
+    public let segments: [TranscriptSegmentModel]?
     public let createdAt: String
 
     public var id: String { transcriptId }
@@ -150,6 +167,7 @@ public struct TranscriptItemModel: Codable, Equatable, Identifiable, Sendable {
         case sttEngine = "stt_engine"
         case fullText = "full_text"
         case hasSelfSpeech = "has_self_speech"
+        case segments
         case createdAt = "created_at"
     }
 }
@@ -167,15 +185,48 @@ public struct TranscriptRow: Codable, Equatable, Identifiable, Sendable {
 
 public struct SpeechMemoryTermItem: Codable, Equatable, Identifiable, Sendable {
     public let term: String
+    public let category: String?
+    public let description: String?
+    public let aliases: [String]?
     public let confusedForms: [String]
     public let correctionCount: Int
+    public let source: String?
 
     public var id: String { term }
 
     enum CodingKeys: String, CodingKey {
         case term
+        case category
+        case description
+        case aliases
         case confusedForms = "confused_forms"
         case correctionCount = "correction_count"
+        case source
+    }
+}
+
+public struct LearnedDiffPair: Codable, Equatable, Sendable {
+    public let wrong: String
+    public let right: String
+}
+
+public struct UpdateEpisodeResponse: Codable, Equatable, Sendable {
+    public let episode: EpisodeItem
+    public let learnedPairs: [LearnedDiffPair]
+
+    enum CodingKeys: String, CodingKey {
+        case episode
+        case learnedPairs = "learned_pairs"
+    }
+}
+
+public struct UpdateFactResponse: Codable, Equatable, Sendable {
+    public let fact: MemoryFactItem
+    public let learnedPairs: [LearnedDiffPair]
+
+    enum CodingKeys: String, CodingKey {
+        case fact
+        case learnedPairs = "learned_pairs"
     }
 }
 
@@ -301,6 +352,42 @@ public struct SikiMemoryPalaceClient: Sendable {
         _ = try await send(url: url, method: "DELETE")
     }
 
+    public func updateFact(
+        factId: String,
+        content: String,
+        learnFromEdits: Bool = true
+    ) async throws -> UpdateFactResponse {
+        guard let url = URL(string: "\(baseUrl)/v1/memory/palace/facts/\(factId)") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        let payload: [String: Any] = [
+            "content": content,
+            "learn_from_edits": learnFromEdits,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await send(url: url, method: "PATCH", body: body)
+        return try JSONDecoder().decode(UpdateFactResponse.self, from: data)
+    }
+
+    public func updateEpisode(
+        episodeId: String,
+        title: String? = nil,
+        summary: String? = nil,
+        polishedText: String? = nil,
+        learnFromEdits: Bool = true
+    ) async throws -> UpdateEpisodeResponse {
+        guard let url = URL(string: "\(baseUrl)/v1/episodes/\(episodeId)") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        var payload: [String: Any] = ["learn_from_edits": learnFromEdits]
+        if let title { payload["title"] = title }
+        if let summary { payload["summary"] = summary }
+        if let polishedText { payload["polished_text"] = polishedText }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await send(url: url, method: "PATCH", body: body)
+        return try JSONDecoder().decode(UpdateEpisodeResponse.self, from: data)
+    }
+
     public func fetchEpisodes(
         query: String? = nil,
         includeOpen: Bool = true,
@@ -360,12 +447,42 @@ public struct SikiMemoryPalaceClient: Sendable {
         return try Self.decodeTranscripts(from: data)
     }
 
-    public func fetchSpeechMemory(limit: Int = 25) async throws -> SpeechMemoryOverview {
+    public func fetchSpeechMemory(limit: Int = 50) async throws -> SpeechMemoryOverview {
         guard let url = URL(string: "\(baseUrl)/v1/memory/speech?limit=\(limit)") else {
             throw SikiPalaceClientError.invalidURL
         }
         let data = try await send(url: url, method: "GET")
         return try JSONDecoder().decode(SpeechMemoryOverview.self, from: data)
+    }
+
+    public func upsertGlossaryTerm(
+        term: String,
+        category: String = "",
+        description: String = "",
+        aliases: [String] = [],
+        confusedForms: [String] = []
+    ) async throws -> SpeechMemoryTermItem {
+        guard let url = URL(string: "\(baseUrl)/v1/memory/speech/terms") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        let payload: [String: Any] = [
+            "term": term,
+            "category": category,
+            "description": description,
+            "aliases": aliases,
+            "confused_forms": confusedForms,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let data = try await send(url: url, method: "POST", body: body)
+        return try JSONDecoder().decode(SpeechMemoryTermItem.self, from: data)
+    }
+
+    public func deleteGlossaryTerm(term: String) async throws {
+        let encoded = term.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? term
+        guard let url = URL(string: "\(baseUrl)/v1/memory/speech/terms/\(encoded)") else {
+            throw SikiPalaceClientError.invalidURL
+        }
+        _ = try await send(url: url, method: "DELETE")
     }
 
     public func calibrateTranscript(

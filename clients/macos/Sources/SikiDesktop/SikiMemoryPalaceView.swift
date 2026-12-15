@@ -96,6 +96,19 @@ final class SikiMemoryPalaceViewModel: ObservableObject {
 
     @Published var editingRoomTitle: String = ""
     @Published var isEditingTitle: Bool = false
+    @Published var isEditingSummary: Bool = false
+    @Published var editingRoomSummary: String = ""
+    @Published var editingFactId: String?
+    @Published var editingFactContent: String = ""
+    @Published var editingEpisodeId: String?
+    @Published var editingEpisodeTitle: String = ""
+    @Published var editingEpisodeSummary: String = ""
+    @Published var editingEpisodePolished: String = ""
+    @Published var isAddingGlossary: Bool = false
+    @Published var newGlossaryTerm: String = ""
+    @Published var newGlossaryCategory: String = "가족"
+    @Published var newGlossaryDescription: String = ""
+    @Published var newGlossaryAliases: String = ""
     @Published var expandedEpisodeIds: Set<String> = []
     @Published var episodeDetails: [String: EpisodeDetail] = [:]
     @Published var editingTranscriptId: String?
@@ -131,7 +144,7 @@ final class SikiMemoryPalaceViewModel: ObservableObject {
                 query: searchQuery.isEmpty ? nil : searchQuery,
                 limit: 25
             )
-            async let fetchedSpeech = client.fetchSpeechMemory(limit: 25)
+            async let fetchedSpeech = client.fetchSpeechMemory(limit: 80)
 
             rooms = try await fetchedRooms
             episodes = try await fetchedEpisodes
@@ -187,6 +200,95 @@ final class SikiMemoryPalaceViewModel: ObservableObject {
             _ = try await client.updateRoom(roomId: roomId, title: trimmed)
             isEditingTitle = false
             showToast("주제 방 이름을 바꿨어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveRoomSummary(client: SikiMemoryPalaceClient) async {
+        guard let roomId = selectedRoomId else { return }
+        let trimmed = editingRoomSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try await client.updateRoom(roomId: roomId, livingSummary: trimmed)
+            isEditingSummary = false
+            showToast("방 요약을 수정했어요.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveFactEdit(client: SikiMemoryPalaceClient, factId: String) async {
+        let trimmed = editingFactContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            let res = try await client.updateFact(factId: factId, content: trimmed, learnFromEdits: true)
+            editingFactId = nil
+            if res.learnedPairs.isEmpty {
+                showToast("기억 항목을 수정했어요.")
+            } else {
+                let learned = res.learnedPairs.map { "\($0.wrong)→\($0.right)" }.joined(separator: ", ")
+                showToast("수정 완료 · 자동 학습: \(learned)")
+            }
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveEpisodeEdit(client: SikiMemoryPalaceClient, episodeId: String) async {
+        do {
+            let res = try await client.updateEpisode(
+                episodeId: episodeId,
+                title: editingEpisodeTitle,
+                summary: editingEpisodeSummary,
+                polishedText: editingEpisodePolished,
+                learnFromEdits: true
+            )
+            editingEpisodeId = nil
+            if res.learnedPairs.isEmpty {
+                showToast("대화 정리를 수정했어요.")
+            } else {
+                let learned = res.learnedPairs.map { "\($0.wrong)→\($0.right)" }.joined(separator: ", ")
+                showToast("수정 완료 · 자동 튜닝: \(learned)")
+            }
+            episodeDetails.removeValue(forKey: episodeId)
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func saveNewGlossaryTerm(client: SikiMemoryPalaceClient) async {
+        let cleanTerm = newGlossaryTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTerm.isEmpty else { return }
+        let aliasList = newGlossaryAliases
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        do {
+            _ = try await client.upsertGlossaryTerm(
+                term: cleanTerm,
+                category: newGlossaryCategory,
+                description: newGlossaryDescription.trimmingCharacters(in: .whitespacesAndNewlines),
+                aliases: aliasList
+            )
+            newGlossaryTerm = ""
+            newGlossaryDescription = ""
+            newGlossaryAliases = ""
+            isAddingGlossary = false
+            showToast("고유명사 '\(cleanTerm)'을 등록했어요. 다음 전사·다듬기부터 바로 반영됩니다.")
+            await loadAll(client: client)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func deleteGlossaryTerm(client: SikiMemoryPalaceClient, term: String) async {
+        do {
+            try await client.deleteGlossaryTerm(term: term)
+            showToast("'\(term)' 항목을 삭제했어요.")
             await loadAll(client: client)
         } catch {
             errorMessage = error.localizedDescription
@@ -745,15 +847,52 @@ struct SikiMemoryPalaceView: View {
                         .foregroundStyle(SikiColor.ink)
                 }
 
-                if !detail.room.livingSummary.isEmpty {
-                    Text(detail.room.livingSummary)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(SikiColor.inkSecondary)
-                        .lineSpacing(3)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(SikiColor.paper)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                if vm.isEditingSummary {
+                    VStack(alignment: .leading, spacing: 6) {
+                        TextEditor(text: $vm.editingRoomSummary)
+                            .font(.system(size: 12.5))
+                            .frame(minHeight: 62)
+                            .padding(4)
+                            .background(SikiColor.paper)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.vermilionHalo, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        HStack(spacing: 8) {
+                            Button("요약 저장") {
+                                Task { await vm.saveRoomSummary(client: manager.palaceClient) }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(SikiColor.vermilion)
+                            .clipShape(Capsule())
+                            Button("취소") {
+                                vm.isEditingSummary = false
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SikiColor.inkMuted)
+                        }
+                    }
+                } else {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(detail.room.livingSummary.isEmpty ? "아직 요약이 없습니다." : detail.room.livingSummary)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                            .lineSpacing(3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button("요약 수정") {
+                            vm.editingRoomSummary = detail.room.livingSummary
+                            vm.isEditingSummary = true
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.slate)
+                    }
+                    .padding(10)
+                    .background(SikiColor.paper)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
                 }
             }
             .sikiCard(padding: 14)
@@ -784,6 +923,7 @@ struct SikiMemoryPalaceView: View {
                     ForEach(detail.facts) { fact in
                         let superseded = fact.status == "superseded"
                         let colors = factKindColor(fact.kind)
+                        let isEditingThisFact = vm.editingFactId == fact.factId
                         HStack(alignment: .top, spacing: 8) {
                             Text(factKindLabel(fact.kind))
                                 .font(.system(size: 10, weight: .semibold))
@@ -794,25 +934,68 @@ struct SikiMemoryPalaceView: View {
                                 .clipShape(Capsule())
                                 .padding(.top, 1)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(fact.content)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(superseded ? SikiColor.inkMuted : SikiColor.ink)
-                                    .strikethrough(superseded)
-                                if !fact.factKey.isEmpty || superseded {
-                                    Text(
-                                        [
-                                            fact.factKey.isEmpty ? nil : "항목: \(fact.factKey)",
-                                            superseded ? "새 결정으로 대체됨" : nil,
-                                        ]
-                                        .compactMap { $0 }
-                                        .joined(separator: " · ")
-                                    )
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(SikiColor.inkMuted)
+                            VStack(alignment: .leading, spacing: 4) {
+                                if isEditingThisFact {
+                                    TextField("기억 내용 수정", text: $vm.editingFactContent)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12.5))
+                                    HStack(spacing: 8) {
+                                        Button("저장 · 자동 학습") {
+                                            Task {
+                                                await vm.saveFactEdit(
+                                                    client: manager.palaceClient,
+                                                    factId: fact.factId
+                                                )
+                                            }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(Color.white)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(SikiColor.vermilion)
+                                        .clipShape(Capsule())
+                                        Button("취소") {
+                                            vm.editingFactId = nil
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(SikiColor.inkMuted)
+                                    }
+                                } else {
+                                    Text(fact.content)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(superseded ? SikiColor.inkMuted : SikiColor.ink)
+                                        .strikethrough(superseded)
+                                    if !fact.factKey.isEmpty || superseded {
+                                        Text(
+                                            [
+                                                fact.factKey.isEmpty ? nil : "항목: \(fact.factKey)",
+                                                superseded ? "새 결정으로 대체됨" : nil,
+                                            ]
+                                            .compactMap { $0 }
+                                            .joined(separator: " · ")
+                                        )
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(SikiColor.inkMuted)
+                                    }
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
+
+                            if !isEditingThisFact {
+                                Button {
+                                    vm.editingFactId = fact.factId
+                                    vm.editingFactContent = fact.content
+                                } label: {
+                                    Image(systemName: "pencil")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(SikiColor.slate)
+                                        .padding(4)
+                                }
+                                .buttonStyle(.plain)
+                                .help("이 기억 항목 수정 및 자동 튜닝")
+                            }
 
                             Button {
                                 Task { await vm.deleteFact(client: manager.palaceClient, factId: fact.factId) }
@@ -963,17 +1146,78 @@ struct SikiMemoryPalaceView: View {
             }
 
             if expanded {
-                if let polished = ep.polishedText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !polished.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("✨ 문맥 다듬기 본문")
-                            .font(.system(size: 10.5, weight: .semibold))
+                let isEditingThisEp = vm.editingEpisodeId == ep.episodeId
+                if isEditingThisEp {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("✏️ 기억 궁전 정리 수정 (저장 시 바뀐 단어를 자동 학습)")
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(SikiColor.vermilion)
-                        Text(polished)
+                        TextField("대화 제목", text: $vm.editingEpisodeTitle)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12.5, weight: .semibold))
+                        TextField("요약", text: $vm.editingEpisodeSummary)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12))
+                        TextEditor(text: $vm.editingEpisodePolished)
                             .font(.system(size: 12.5))
-                            .foregroundStyle(SikiColor.ink)
-                            .lineSpacing(3)
-                            .textSelection(.enabled)
+                            .frame(minHeight: 84)
+                            .padding(4)
+                            .background(SikiColor.paper)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.vermilionHalo, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        HStack(spacing: 8) {
+                            Button("저장 · 단어 자동 튜닝") {
+                                Task {
+                                    await vm.saveEpisodeEdit(
+                                        client: manager.palaceClient,
+                                        episodeId: ep.episodeId
+                                    )
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(SikiColor.vermilion)
+                            .clipShape(Capsule())
+                            Button("취소") {
+                                vm.editingEpisodeId = nil
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SikiColor.inkMuted)
+                        }
+                    }
+                    .padding(10)
+                    .background(SikiColor.vermilionSoft.opacity(0.35))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.vermilionHalo, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                } else {
+                    let polished = (ep.polishedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("✨ 문맥 다듬기 본문")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(SikiColor.vermilion)
+                            Spacer()
+                            Button("수정 · 자동 튜닝") {
+                                vm.editingEpisodeId = ep.episodeId
+                                vm.editingEpisodeTitle = ep.title
+                                vm.editingEpisodeSummary = ep.summary
+                                vm.editingEpisodePolished = polished.isEmpty ? ep.combinedText : polished
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(SikiColor.slate)
+                        }
+                        if !polished.isEmpty {
+                            Text(polished)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(SikiColor.ink)
+                                .lineSpacing(3)
+                                .textSelection(.enabled)
+                        }
                     }
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1008,11 +1252,8 @@ struct SikiMemoryPalaceView: View {
                                 .help(playingThis ? "정지" : "이 조각 녹음 듣기")
 
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(tr.fullText)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(SikiColor.ink)
-                                        .textSelection(.enabled)
-                                    Text("\(tr.hasSelfSpeech ? "내 목소리" : "주변/타인") · \(shortTimestamp(tr.createdAt))")
+                                    transcriptBodyView(tr)
+                                    Text("\(tr.hasSelfSpeech ? "내 목소리" : "주변/타인") · \(tr.kind) · \(shortTimestamp(tr.createdAt))")
                                         .font(.system(size: 10))
                                         .foregroundStyle(SikiColor.inkMuted)
                                 }
@@ -1037,6 +1278,36 @@ struct SikiMemoryPalaceView: View {
         }
     }
 
+    @ViewBuilder
+    private func transcriptBodyView(_ tr: TranscriptItemModel) -> some View {
+        let segs = (tr.segments ?? []).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let uniqueSpeakers = Set(segs.map(\.speakerId))
+        if uniqueSpeakers.count >= 2 {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(segs.enumerated()), id: \.offset) { _, seg in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(seg.isSelf ? "나" : "상대방")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(seg.isSelf ? SikiColor.sage : SikiColor.slate)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(seg.isSelf ? SikiColor.sageBg : SikiColor.slateBg)
+                            .clipShape(Capsule())
+                        Text(seg.text)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SikiColor.ink)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        } else {
+            Text(tr.fullText)
+                .font(.system(size: 12.5))
+                .foregroundStyle(SikiColor.ink)
+                .textSelection(.enabled)
+        }
+    }
+
     // MARK: - Transcripts & Speech Memory Tuning View
 
     private var transcriptsView: some View {
@@ -1045,32 +1316,116 @@ struct SikiMemoryPalaceView: View {
                 if let mem = vm.speechMemory {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text("내 음성 메모리 (한국어 맞춤 단어)")
+                            Text("고유명사 · 인물 사전 & 음성 메모리")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(SikiColor.ink)
                             Spacer()
                             Text("교정 \(mem.totalCorrections)회 · 성문 \(Int(mem.selfVoiceSeconds))초")
                                 .font(.system(size: 11))
                                 .foregroundStyle(SikiColor.inkMuted)
+                            Button(vm.isAddingGlossary ? "닫기" : "+ 인물·고유명사 추가") {
+                                vm.isAddingGlossary.toggle()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(SikiColor.vermilion)
+                            .clipShape(Capsule())
                         }
+
+                        if vm.isAddingGlossary {
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 8) {
+                                    Picker("분류", selection: $vm.newGlossaryCategory) {
+                                        Text("가족").tag("가족")
+                                        Text("반려동물").tag("반려동물")
+                                        Text("친구").tag("친구")
+                                        Text("직장").tag("직장")
+                                        Text("장소").tag("장소")
+                                        Text("용어").tag("용어")
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 96)
+
+                                    TextField("이름/단어 (예: 제법이)", text: $vm.newGlossaryTerm)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12))
+
+                                    TextField("관계/설명 (예: 우리집 강아지)", text: $vm.newGlossaryDescription)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12))
+                                }
+
+                                HStack(spacing: 8) {
+                                    TextField("별명·호칭 (쉼표 구분, 예: 제법, 댕댕이)", text: $vm.newGlossaryAliases)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12))
+
+                                    Button("등록") {
+                                        Task { await vm.saveNewGlossaryTerm(client: manager.palaceClient) }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(Color.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(SikiColor.ink)
+                                    .clipShape(Capsule())
+                                }
+                            }
+                            .padding(10)
+                            .background(SikiColor.paper)
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.border, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+
                         if mem.terms.isEmpty {
-                            Text("아래 전사에서 틀린 단어를 고쳐 저장하면 다음 전사부터 자동으로 반영됩니다.")
+                            Text("가족·강아지·친구·동료 이름이나 자주 틀리는 단어를 등록해 두면 전사와 문맥 다듬기 정확도가 크게 올라갑니다.")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(SikiColor.inkMuted)
                         } else {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(mem.terms) { term in
+                                        let cat = (term.category ?? "").trimmingCharacters(in: .whitespaces)
+                                        let desc = (term.description ?? "").trimmingCharacters(in: .whitespaces)
                                         let prefix = term.confusedForms.isEmpty
                                             ? ""
                                             : "\(term.confusedForms.joined(separator: "/")) → "
-                                        Text("\(prefix)\(term.term)")
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(SikiColor.ink)
-                                            .padding(.horizontal, 9)
-                                            .padding(.vertical, 4)
-                                            .background(SikiColor.subtle)
-                                            .clipShape(Capsule())
+                                        HStack(spacing: 4) {
+                                            if !cat.isEmpty {
+                                                Text(cat)
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                                    .foregroundStyle(SikiColor.vermilion)
+                                                    .padding(.horizontal, 5)
+                                                    .padding(.vertical, 1)
+                                                    .background(SikiColor.vermilionSoft)
+                                                    .clipShape(Capsule())
+                                            }
+                                            Text("\(prefix)\(term.term)\(desc.isEmpty ? "" : " (\(desc))")")
+                                                .font(.system(size: 11, weight: .medium))
+                                                .foregroundStyle(SikiColor.ink)
+                                            Button {
+                                                Task {
+                                                    await vm.deleteGlossaryTerm(
+                                                        client: manager.palaceClient,
+                                                        term: term.term
+                                                    )
+                                                }
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .foregroundStyle(SikiColor.inkMuted)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("삭제")
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(SikiColor.subtle)
+                                        .clipShape(Capsule())
                                     }
                                 }
                             }
@@ -1136,10 +1491,7 @@ struct SikiMemoryPalaceView: View {
                                 .foregroundStyle(SikiColor.inkMuted)
                             }
                         } else {
-                            Text(tr.fullText)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(SikiColor.ink)
-                                .textSelection(.enabled)
+                            transcriptBodyView(tr)
 
                             HStack(spacing: 10) {
                                 let isPlaying = vm.playingChunkId == tr.chunkId

@@ -205,6 +205,9 @@ class VoiceProfile(BaseModel):
 
 class SpeechMemoryTerm(BaseModel):
     term: str
+    category: str = ""
+    description: str = ""
+    aliases: list[str] = Field(default_factory=list)
     confused_forms: list[str] = Field(default_factory=list)
     weight: float = Field(default=1.0, ge=0.0)
     correction_count: int = Field(default=0, ge=0)
