@@ -3,6 +3,7 @@ import SikiDesktopCore
 import SwiftUI
 
 enum SikiSetupTab: String, CaseIterable, Identifiable {
+    case palace = "기억 궁전"
     case pairing = "폰 연결 (QR)"
     case speech = "음성 인식"
     case agents = "외부 에이전트"
@@ -62,63 +63,70 @@ struct SikiSetupWindow: View {
             .padding(.horizontal, 20)
 
             // Tab Content
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    switch uiState.activeTab {
-                    case .pairing:
-                        pairingSection
-                    case .speech:
-                        speechSection
-                    case .agents:
-                        agentsSection
+            if uiState.activeTab == .palace {
+                SikiMemoryPalaceView(manager: manager)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        switch uiState.activeTab {
+                        case .palace:
+                            EmptyView()
+                        case .pairing:
+                            pairingSection
+                        case .speech:
+                            speechSection
+                        case .agents:
+                            agentsSection
+                        }
                     }
+                    .padding(20)
                 }
-                .padding(20)
-            }
 
-            Divider().overlay(SikiColor.border)
+                Divider().overlay(SikiColor.border)
 
-            // Bottom Action Bar
-            HStack(spacing: 10) {
-                if let msg = uiState.setupToast ?? (manager.statusMessage.isEmpty ? nil : manager.statusMessage) {
-                    Text(msg)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(SikiColor.sage)
-                        .lineLimit(1)
-                }
-                Spacer()
-                if manager.health.online {
-                    Button("서버 중지") {
-                        Task { await manager.stopServer() }
+                // Bottom Action Bar (Settings tabs)
+                HStack(spacing: 10) {
+                    if let msg = uiState.setupToast ?? (manager.statusMessage.isEmpty ? nil : manager.statusMessage) {
+                        Text(msg)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(SikiColor.sage)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if manager.health.online {
+                        Button("서버 중지") {
+                            Task { await manager.stopServer() }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(SikiColor.subtle)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                        .disabled(manager.isBusy)
+                    }
+                    Button {
+                        Task { await manager.saveConfigAndRestart() }
+                    } label: {
+                        Text(manager.isBusy ? "적용 중..." : "저장 및 서버 적용")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(Color.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 8)
+                            .background(SikiColor.ink)
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SikiColor.inkSecondary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(SikiColor.subtle)
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
                     .disabled(manager.isBusy)
                 }
-                Button {
-                    Task { await manager.saveConfigAndRestart() }
-                } label: {
-                    Text(manager.isBusy ? "적용 중..." : "저장 및 서버 적용")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(SikiColor.ink)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                }
-                .buttonStyle(.plain)
-                .disabled(manager.isBusy)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(SikiColor.ivory)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 12)
-            .background(SikiColor.ivory)
         }
-        .frame(minWidth: 540, idealWidth: 560, minHeight: 580, idealHeight: 620)
+        .frame(minWidth: 680, idealWidth: 780, minHeight: 560, idealHeight: 650)
         .background(SikiColor.paper)
     }
 
@@ -367,6 +375,36 @@ struct SikiSetupWindow: View {
                     }
                 }
                 .labelsHidden()
+            }
+            .sikiCard()
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("기억 궁전 & Jev 실시간 즉답 (Fast Lane)")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(SikiColor.ink)
+                    Spacer()
+                    if manager.health.online {
+                        SikiStatusPill(
+                            text: manager.health.decisionBackend.hasPrefix("jev") ? "Jev 활성" : "기본 모드",
+                            isPositive: manager.health.decisionBackend.hasPrefix("jev")
+                        )
+                    }
+                }
+                Toggle("기억 궁전 자동 정리 (대화 묶기 · 주제 방 축적)", isOn: $manager.config.memoryPalaceEnabled)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(SikiColor.ink)
+                Toggle("실시간 즉석 궁금증 Fast Lane (Duet 즉시 전달)", isOn: $manager.config.fastLaneEnabled)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(SikiColor.ink)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("TypeSafe AI Jev API 키 (선택 · 넣으면 0.2초 System One 판별 활성)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(SikiColor.inkSecondary)
+                    SecureField("SIKI_JEV_API_KEY", text: $manager.config.jevApiKey)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
             }
             .sikiCard()
         }

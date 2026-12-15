@@ -63,6 +63,9 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
     public var duetBridgeEnabled: Bool
     public var duetChannel: String
     public var duetChannelRoutes: String
+    public var jevApiKey: String
+    public var fastLaneEnabled: Bool
+    public var memoryPalaceEnabled: Bool
     public var serverRepoPath: String
     public var dataDirPath: String
     public var launchAtLogin: Bool
@@ -80,6 +83,9 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         duetBridgeEnabled: Bool = false,
         duetChannel: String = "siki",
         duetChannelRoutes: String = "travel=여행,work=업무,shopping=쇼핑,life=일상",
+        jevApiKey: String = "",
+        fastLaneEnabled: Bool = true,
+        memoryPalaceEnabled: Bool = true,
         serverRepoPath: String = "",
         dataDirPath: String = "",
         launchAtLogin: Bool = true
@@ -96,9 +102,35 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.duetBridgeEnabled = duetBridgeEnabled
         self.duetChannel = duetChannel
         self.duetChannelRoutes = duetChannelRoutes
+        self.jevApiKey = jevApiKey
+        self.fastLaneEnabled = fastLaneEnabled
+        self.memoryPalaceEnabled = memoryPalaceEnabled
         self.serverRepoPath = serverRepoPath
         self.dataDirPath = dataDirPath
         self.launchAtLogin = launchAtLogin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8765
+        self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        self.mcpToken = try c.decodeIfPresent(String.self, forKey: .mcpToken) ?? ""
+        self.sttBackend = try c.decodeIfPresent(SikiSttBackendOption.self, forKey: .sttBackend) ?? .gemini
+        self.geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
+        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-3.5-flash-lite"
+        self.speakerMatchThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerMatchThreshold) ?? 0.45
+        self.analysisMode = try c.decodeIfPresent(SikiAnalysisModeOption.self, forKey: .analysisMode) ?? .passthrough
+        self.publicBaseUrl = try c.decodeIfPresent(String.self, forKey: .publicBaseUrl) ?? ""
+        self.duetBridgeEnabled = try c.decodeIfPresent(Bool.self, forKey: .duetBridgeEnabled) ?? false
+        self.duetChannel = try c.decodeIfPresent(String.self, forKey: .duetChannel) ?? "siki"
+        self.duetChannelRoutes = try c.decodeIfPresent(String.self, forKey: .duetChannelRoutes)
+            ?? "travel=여행,work=업무,shopping=쇼핑,life=일상"
+        self.jevApiKey = try c.decodeIfPresent(String.self, forKey: .jevApiKey) ?? ""
+        self.fastLaneEnabled = try c.decodeIfPresent(Bool.self, forKey: .fastLaneEnabled) ?? true
+        self.memoryPalaceEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryPalaceEnabled) ?? true
+        self.serverRepoPath = try c.decodeIfPresent(String.self, forKey: .serverRepoPath) ?? ""
+        self.dataDirPath = try c.decodeIfPresent(String.self, forKey: .dataDirPath) ?? ""
+        self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? true
     }
 
     public static func generateRandomToken(byteCount: Int = 24) -> String {
@@ -136,7 +168,12 @@ public final class SikiDesktopConfigStore {
 
     public func load() -> SikiDesktopConfig {
         if let data = try? Data(contentsOf: configURL),
-           let decoded = try? JSONDecoder().decode(SikiDesktopConfig.self, from: data) {
+           var decoded = try? JSONDecoder().decode(SikiDesktopConfig.self, from: data) {
+            if decoded.jevApiKey.isEmpty,
+               let imported = importFromExistingLaunchAgent(),
+               !imported.jevApiKey.isEmpty {
+                decoded.jevApiKey = imported.jevApiKey
+            }
             return decoded
         }
 
@@ -200,6 +237,12 @@ public final class SikiDesktopConfigStore {
         env["SIKI_DUET_BRIDGE_ENABLED"] = config.duetBridgeEnabled ? "true" : "false"
         env["SIKI_DUET_BRIDGE_CHANNEL"] = config.duetChannel
         env["SIKI_DUET_BRIDGE_CHANNEL_ROUTES"] = config.duetChannelRoutes
+        if !config.jevApiKey.isEmpty {
+            env["SIKI_JEV_API_KEY"] = config.jevApiKey
+        }
+        env["SIKI_DECISION_BACKEND"] = "auto"
+        env["SIKI_FAST_LANE_ENABLED"] = config.fastLaneEnabled ? "true" : "false"
+        env["SIKI_MEMORY_PALACE_ENABLED"] = config.memoryPalaceEnabled ? "true" : "false"
         return env
     }
 
@@ -227,6 +270,9 @@ public final class SikiDesktopConfigStore {
         cfg.duetBridgeEnabled = (env["SIKI_DUET_BRIDGE_ENABLED"]?.lowercased() == "true")
         cfg.duetChannel = env["SIKI_DUET_BRIDGE_CHANNEL"] ?? "siki"
         cfg.duetChannelRoutes = env["SIKI_DUET_BRIDGE_CHANNEL_ROUTES"] ?? cfg.duetChannelRoutes
+        cfg.jevApiKey = env["SIKI_JEV_API_KEY"] ?? ""
+        cfg.fastLaneEnabled = (env["SIKI_FAST_LANE_ENABLED"]?.lowercased() != "false")
+        cfg.memoryPalaceEnabled = (env["SIKI_MEMORY_PALACE_ENABLED"]?.lowercased() != "false")
         cfg.dataDirPath = env["SIKI_DATA_DIR"] ?? ""
 
         if let workDir = plist["WorkingDirectory"] as? String {

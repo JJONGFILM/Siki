@@ -67,10 +67,15 @@ struct SikiDesktopSelfTestMain {
         cfg.sttBackend = .gemini
         cfg.speakerMatchThreshold = 0.44
         cfg.duetBridgeEnabled = true
+        cfg.jevApiKey = "test-jev-key"
+        cfg.fastLaneEnabled = true
+        cfg.memoryPalaceEnabled = true
         try store.save(cfg)
 
         let reloaded = store.load()
         assertEqual(reloaded.apiKey, "test-api-key", "reload_api_key")
+        assertEqual(reloaded.jevApiKey, "test-jev-key", "reload_jev_key")
+        assertEqual(reloaded.fastLaneEnabled, true, "reload_fast_lane")
         assertTrue(abs(reloaded.speakerMatchThreshold - 0.44) < 0.001, "reload_threshold")
 
         let env = store.buildLaunchAgentEnvironment(config: reloaded)
@@ -78,7 +83,79 @@ struct SikiDesktopSelfTestMain {
         assertEqual(env["SIKI_STT_BACKEND"], "gemini", "env_stt")
         assertEqual(env["SIKI_SPEAKER_MATCH_THRESHOLD"], "0.44", "env_threshold")
         assertEqual(env["SIKI_DUET_BRIDGE_ENABLED"], "true", "env_duet_bridge")
+        assertEqual(env["SIKI_JEV_API_KEY"], "test-jev-key", "env_jev_key")
+        assertEqual(env["SIKI_FAST_LANE_ENABLED"], "true", "env_fast_lane")
+        assertEqual(env["SIKI_MEMORY_PALACE_ENABLED"], "true", "env_memory_palace")
 
-        print("PASS: All SikiDesktopCore self-tests passed (4/4 groups).")
+        // 5. Memory Palace & Episode JSON decoding
+        let roomsJson = """
+        {
+          "items": [
+            {
+              "room": {
+                "room_id": "rm_1",
+                "slug": "도쿄-여행",
+                "title": "도쿄 가족 여행",
+                "domain": "travel",
+                "living_summary": "5월 제주도로 변경",
+                "keywords": ["제주도", "숙소"],
+                "episode_count": 2,
+                "last_episode_id": "ep_2",
+                "updated_at": "2026-12-15T01:00:00Z"
+              },
+              "active_facts": [
+                {
+                  "fact_id": "mf_1",
+                  "room_id": "rm_1",
+                  "episode_id": "ep_2",
+                  "kind": "decision",
+                  "status": "active",
+                  "content": "제주도로 여행지 변경",
+                  "fact_key": "여행지",
+                  "superseded_by": null,
+                  "source_excerpt": "대신 제주도로 바꾸자",
+                  "updated_at": "2026-12-15T01:00:00Z"
+                }
+              ]
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let decodedRooms = try SikiMemoryPalaceClient.decodeRooms(from: roomsJson)
+        assertEqual(decodedRooms.count, 1, "decode_rooms_count")
+        assertEqual(decodedRooms[0].room.title, "도쿄 가족 여행", "decode_room_title")
+        assertEqual(decodedRooms[0].activeFacts[0].kind, "decision", "decode_fact_kind")
+
+        let episodesJson = """
+        {
+          "items": [
+            {
+              "episode": {
+                "episode_id": "ep_2",
+                "session_id": "sess_1",
+                "status": "finalized",
+                "title": "제주도 변경",
+                "topic_bucket": "travel",
+                "room_id": "rm_1",
+                "continuity_action": "continue",
+                "transcript_ids": ["tr_1", "tr_2"],
+                "combined_text": "도쿄 대신 제주도로 바꾸자",
+                "summary": "제주도 여행 결정",
+                "entities": ["제주도"],
+                "has_self_speech": true,
+                "started_at": "2026-12-15T00:50:00Z",
+                "ended_at": "2026-12-15T00:55:00Z"
+              },
+              "room": null
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let decodedEpisodes = try SikiMemoryPalaceClient.decodeEpisodes(from: episodesJson)
+        assertEqual(decodedEpisodes.count, 1, "decode_episodes_count")
+        assertEqual(decodedEpisodes[0].episode.transcriptIds.count, 2, "decode_episode_chunks")
+        assertEqual(decodedEpisodes[0].episode.continuityAction, "continue", "decode_episode_continuity")
+
+        print("PASS: All SikiDesktopCore self-tests passed (5/5 groups).")
     }
 }
