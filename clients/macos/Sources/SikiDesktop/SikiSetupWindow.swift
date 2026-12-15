@@ -247,14 +247,11 @@ struct SikiSetupWindow: View {
 
                 if manager.config.sttBackend == .gemini {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("Gemini 전사 모델 (비교 테스트 가능)")
+                        Text("Gemini 전사 모델")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SikiColor.inkSecondary)
                         Picker("Gemini 전사 모델", selection: $manager.config.geminiModel) {
-                            Text("gemini-transcribe-1 (최신 전사 전용 · 추천)").tag("gemini-transcribe-1")
-                            Text("gemini-3.5-transcribe (전사 전용)").tag("gemini-3.5-transcribe")
-                            Text("gemini-3.5-flash (표준 · 화자 분리)").tag("gemini-3.5-flash")
-                            Text("gemini-3.5-flash-lite (초경량)").tag("gemini-3.5-flash-lite")
+                            Text("gemini-transcribe-1 (전용 한국어 전사 · 추천)").tag("gemini-transcribe-1")
                         }
                         .labelsHidden()
 
@@ -272,6 +269,27 @@ struct SikiSetupWindow: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(SikiColor.ink)
                     .padding(.top, 4)
+
+                if manager.config.sttPolishEnabled {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("문맥 다듬기 모델 (Claude API)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        Picker("문맥 다듬기 모델", selection: $manager.config.sttPolishModel) {
+                            Text("claude-haiku-4-5 (실시간 빠름 · ~1초 · 추천)").tag("claude-haiku-4-5")
+                            Text("claude-sonnet-4-6 (고정밀 · ~1.7초)").tag("claude-sonnet-4-6")
+                        }
+                        .labelsHidden()
+
+                        Text("Anthropic API 키 (Claude)")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        SecureField("sk-ant-...", text: $manager.config.anthropicApiKey)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    .padding(.top, 2)
+                }
             }
             .sikiCard()
 

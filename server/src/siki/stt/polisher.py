@@ -77,11 +77,36 @@ def _is_safe_polish(raw: str, polished: str) -> bool:
     return True
 
 
+def _extract_json_object(raw_text: str) -> dict:
+    """Parse a JSON object even when wrapped in markdown code fences (e.g. Claude ```json)."""
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2:
+            text = "\n".join(
+                lines[1:-1] if lines[-1].strip().startswith("```") else lines[1:]
+            ).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise
+        parsed = json.loads(text[start : end + 1])
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object from transcript polisher")
+    return parsed
+
+
 class TranscriptPolisher:
     """Speakly-style AI polisher that refines Korean transcripts using before/after context,
     personal Speech Memory confusion pairs, and Memory Palace vocabulary.
     """
 
+    ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
+    ANTHROPIC_VERSION = "2023-06-01"
+    DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5"
     GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
     def __init__(
@@ -93,18 +118,34 @@ class TranscriptPolisher:
         self.settings = settings
         self._http_transport = http_transport
 
+    def _resolve_anthropic_model(self, *, for_episode: bool = False) -> str:
+        if for_episode and self.settings.stt_episode_polish_model.strip():
+            return self.settings.stt_episode_polish_model.strip()
+        configured = self.settings.stt_polish_model.strip()
+        if configured.startswith("claude-"):
+            return configured
+        return self.DEFAULT_ANTHROPIC_MODEL
+
     @property
     def backend_name(self) -> str:
         if not self.settings.stt_polish_enabled or self.settings.stt_polish_backend == "off":
             return "off"
         mode = self.settings.stt_polish_backend
-        if mode in ("auto", "gemini") and self.settings.gemini_api_key.strip():
-            return f"gemini:{self.settings.stt_polish_model}"
+        if mode in ("auto", "anthropic") and self.settings.anthropic_api_key.strip():
+            return f"anthropic:{self._resolve_anthropic_model()}"
         if mode in ("auto", "openai_compat") and (
             self.settings.llm_api_key.strip() or self.settings.analysis_mode == "local_llm"
         ):
             model = self.settings.llm_model or self.settings.ollama_model
             return f"openai_compat:{model}"
+        if mode == "gemini" and self.settings.gemini_api_key.strip():
+            return f"gemini:{self.settings.stt_polish_model}"
+        if (
+            mode == "auto"
+            and self.settings.gemini_api_key.strip()
+            and self.settings.stt_polish_model.strip().startswith("gemini-")
+        ):
+            return f"gemini:{self.settings.stt_polish_model.strip()}"
         return "heuristic"
 
     async def polish_utterance(
@@ -233,7 +274,7 @@ class TranscriptPolisher:
         user_prompt = f"{ctx_block}[전체 대화 원문]\n{heur}"
 
         try:
-            parsed = await self._call_json_llm(system_prompt, user_prompt)
+            parsed = await self._call_json_llm(system_prompt, user_prompt, for_episode=True)
             candidate = str(parsed.get("polished_text", "")).strip()
             if _is_safe_polish(raw, candidate):
                 return candidate
@@ -279,52 +320,80 @@ class TranscriptPolisher:
             return out_list
         return None
 
-    async def _call_json_llm(self, system_prompt: str, user_prompt: str) -> dict:
+    async def _call_json_llm(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        for_episode: bool = False,
+    ) -> dict:
         backend = self.backend_name
-        if backend.startswith("gemini:"):
-            models_to_try = [self.settings.stt_polish_model]
-            if self.settings.stt_polish_model != "gemini-3.1-flash-lite":
-                models_to_try.append("gemini-3.1-flash-lite")
+        if backend.startswith("anthropic:"):
+            model = self._resolve_anthropic_model(for_episode=for_episode)
+            payload = {
+                "model": model,
+                "max_tokens": 2048 if for_episode else 768,
+                "temperature": 0.0,
+                "system": system_prompt,
+                "messages": [{"role": "user", "content": user_prompt}],
+            }
+            async with httpx.AsyncClient(
+                timeout=self.settings.stt_polish_timeout_seconds,
+                transport=self._http_transport,
+            ) as client:
+                resp = await client.post(
+                    self.ANTHROPIC_URL,
+                    headers={
+                        "x-api-key": self.settings.anthropic_api_key.strip(),
+                        "anthropic-version": self.ANTHROPIC_VERSION,
+                        "content-type": "application/json",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            text = "".join(
+                str(block.get("text", ""))
+                for block in data.get("content", [])
+                if isinstance(block, dict) and block.get("type") == "text"
+            ).strip()
+            return _extract_json_object(text)
 
+        if backend.startswith("gemini:"):
+            model = (
+                self.settings.stt_episode_polish_model.strip()
+                if for_episode and self.settings.stt_episode_polish_model.strip()
+                else self.settings.stt_polish_model.strip()
+            )
             payload = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"parts": [{"text": user_prompt}]}],
                 "generationConfig": {
                     "responseMimeType": "application/json",
                     "temperature": 0.0,
-                    "thinkingConfig": {"thinkingLevel": "minimal"},
                 },
             }
             async with httpx.AsyncClient(
                 timeout=self.settings.stt_polish_timeout_seconds,
                 transport=self._http_transport,
             ) as client:
-                last_exc: Exception | None = None
-                for model in models_to_try:
-                    url = f"{self.GEMINI_BASE_URL}/{model}:generateContent"
-                    try:
-                        resp = await client.post(
-                            url,
-                            headers={
-                                "x-goog-api-key": self.settings.gemini_api_key.strip(),
-                                "Content-Type": "application/json",
-                            },
-                            json=payload,
-                        )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        candidates = data.get("candidates") or []
-                        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-                        text = "".join(
-                            str(p.get("text", "")) for p in parts if isinstance(p, dict)
-                        ).strip()
-                        return json.loads(text)
-                    except httpx.HTTPStatusError as exc:
-                        last_exc = exc
-                        if exc.response.status_code not in (404, 429):
-                            raise
-                if last_exc is not None:
-                    raise last_exc
+                url = f"{self.GEMINI_BASE_URL}/{model}:generateContent"
+                resp = await client.post(
+                    url,
+                    headers={
+                        "x-goog-api-key": self.settings.gemini_api_key.strip(),
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+                text = "".join(
+                    str(p.get("text", "")) for p in parts if isinstance(p, dict)
+                ).strip()
+                return _extract_json_object(text)
 
         if backend.startswith("openai_compat:"):
             if self.settings.analysis_mode == "local_llm":
@@ -354,6 +423,6 @@ class TranscriptPolisher:
                 )
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
-            return json.loads(content)
+            return _extract_json_object(content)
 
         raise RuntimeError(f"Unsupported polish backend: {backend}")

@@ -11,7 +11,7 @@ public enum SikiSttBackendOption: String, CaseIterable, Codable, Identifiable, S
     public var displayName: String {
         switch self {
         case .gemini:
-            return "Gemini 3.5 (화자 분리 · 추천)"
+            return "Gemini Transcribe 1 (추천)"
         case .mlxWhisper:
             return "무료 로컬 Apple Silicon (MLX)"
         case .fasterWhisper:
@@ -22,7 +22,7 @@ public enum SikiSttBackendOption: String, CaseIterable, Codable, Identifiable, S
     public var subtitle: String {
         switch self {
         case .gemini:
-            return "가장 정확한 한국어 전사 + 나/상대방 대화 분리"
+            return "전용 한국어 전사 엔진 + Claude 문맥 다듬기"
         case .mlxWhisper:
             return "API 키 없이 맥 GPU로 무료 로컬 처리"
         case .fasterWhisper:
@@ -57,7 +57,10 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
     public var sttBackend: SikiSttBackendOption
     public var geminiApiKey: String
     public var geminiModel: String
+    public var anthropicApiKey: String
     public var sttPolishEnabled: Bool
+    public var sttPolishModel: String
+    public var sttEpisodePolishModel: String
     public var speakerMatchThreshold: Double
     public var analysisMode: SikiAnalysisModeOption
     public var publicBaseUrl: String
@@ -78,7 +81,10 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         sttBackend: SikiSttBackendOption = .gemini,
         geminiApiKey: String = "",
         geminiModel: String = "gemini-transcribe-1",
+        anthropicApiKey: String = "",
         sttPolishEnabled: Bool = true,
+        sttPolishModel: String = "claude-haiku-4-5",
+        sttEpisodePolishModel: String = "claude-sonnet-4-6",
         speakerMatchThreshold: Double = 0.45,
         analysisMode: SikiAnalysisModeOption = .passthrough,
         publicBaseUrl: String = "",
@@ -98,7 +104,10 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.sttBackend = sttBackend
         self.geminiApiKey = geminiApiKey
         self.geminiModel = geminiModel
+        self.anthropicApiKey = anthropicApiKey
         self.sttPolishEnabled = sttPolishEnabled
+        self.sttPolishModel = sttPolishModel
+        self.sttEpisodePolishModel = sttEpisodePolishModel
         self.speakerMatchThreshold = speakerMatchThreshold
         self.analysisMode = analysisMode
         self.publicBaseUrl = publicBaseUrl
@@ -121,7 +130,10 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.sttBackend = try c.decodeIfPresent(SikiSttBackendOption.self, forKey: .sttBackend) ?? .gemini
         self.geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
         self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-transcribe-1"
+        self.anthropicApiKey = try c.decodeIfPresent(String.self, forKey: .anthropicApiKey) ?? ""
         self.sttPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .sttPolishEnabled) ?? true
+        self.sttPolishModel = try c.decodeIfPresent(String.self, forKey: .sttPolishModel) ?? "claude-haiku-4-5"
+        self.sttEpisodePolishModel = try c.decodeIfPresent(String.self, forKey: .sttEpisodePolishModel) ?? "claude-sonnet-4-6"
         self.speakerMatchThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerMatchThreshold) ?? 0.45
         self.analysisMode = try c.decodeIfPresent(SikiAnalysisModeOption.self, forKey: .analysisMode) ?? .passthrough
         self.publicBaseUrl = try c.decodeIfPresent(String.self, forKey: .publicBaseUrl) ?? ""
@@ -173,10 +185,14 @@ public final class SikiDesktopConfigStore {
     public func load() -> SikiDesktopConfig {
         if let data = try? Data(contentsOf: configURL),
            var decoded = try? JSONDecoder().decode(SikiDesktopConfig.self, from: data) {
-            if decoded.jevApiKey.isEmpty,
-               let imported = importFromExistingLaunchAgent(),
-               !imported.jevApiKey.isEmpty {
-                decoded.jevApiKey = imported.jevApiKey
+            if decoded.jevApiKey.isEmpty || decoded.anthropicApiKey.isEmpty,
+               let imported = importFromExistingLaunchAgent() {
+                if decoded.jevApiKey.isEmpty && !imported.jevApiKey.isEmpty {
+                    decoded.jevApiKey = imported.jevApiKey
+                }
+                if decoded.anthropicApiKey.isEmpty && !imported.anthropicApiKey.isEmpty {
+                    decoded.anthropicApiKey = imported.anthropicApiKey
+                }
             }
             return decoded
         }
@@ -229,7 +245,13 @@ public final class SikiDesktopConfigStore {
         env["SIKI_API_KEY"] = config.apiKey
         env["SIKI_STT_BACKEND"] = config.sttBackend.rawValue
         env["SIKI_GEMINI_STT_MODEL"] = config.geminiModel
+        env["SIKI_GEMINI_STT_FALLBACK_MODEL"] = ""
         env["SIKI_STT_POLISH_ENABLED"] = config.sttPolishEnabled ? "true" : "false"
+        env["SIKI_STT_POLISH_MODEL"] = config.sttPolishModel
+        env["SIKI_STT_EPISODE_POLISH_MODEL"] = config.sttEpisodePolishModel
+        if !config.anthropicApiKey.isEmpty {
+            env["SIKI_ANTHROPIC_API_KEY"] = config.anthropicApiKey
+        }
         if !config.geminiApiKey.isEmpty {
             env["SIKI_GEMINI_API_KEY"] = config.geminiApiKey
         }
@@ -266,7 +288,10 @@ public final class SikiDesktopConfigStore {
         }
         cfg.geminiApiKey = env["SIKI_GEMINI_API_KEY"] ?? ""
         cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-transcribe-1"
+        cfg.anthropicApiKey = env["SIKI_ANTHROPIC_API_KEY"] ?? ""
         cfg.sttPolishEnabled = (env["SIKI_STT_POLISH_ENABLED"]?.lowercased() != "false")
+        cfg.sttPolishModel = env["SIKI_STT_POLISH_MODEL"] ?? "claude-haiku-4-5"
+        cfg.sttEpisodePolishModel = env["SIKI_STT_EPISODE_POLISH_MODEL"] ?? "claude-sonnet-4-6"
         if let thr = env["SIKI_SPEAKER_MATCH_THRESHOLD"], let val = Double(thr) {
             cfg.speakerMatchThreshold = val
         }

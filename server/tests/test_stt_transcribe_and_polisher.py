@@ -1,4 +1,4 @@
-"""Tests for gemini-3.5-transcribe native config, 429 fallback, and Speakly-style TranscriptPolisher."""
+"""Tests for gemini-transcribe-1 STT and Speakly-style TranscriptPolisher (Claude/Gemini)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from tests.conftest import make_wav_bytes
 
 
 @pytest.mark.asyncio
-async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_back_on_429(
+async def test_gemini_transcribe_uses_audio_transcription_config_and_explicit_fallback(
     tmp_path: Path,
 ) -> None:
     wav_path = tmp_path / "sample.wav"
@@ -41,9 +41,7 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
                     },
                 )
             return httpx.Response(429, json={"error": {"code": 429, "message": "quota"}})
-        if "gemini-3.5-transcribe" in request.url.path:
-            return httpx.Response(429, json={"error": {"code": 429, "message": "quota"}})
-        # Final fallback gemini-3.5-flash receives context_hints & returns diarized JSON
+        # Explicit multimodal fallback model receives context_hints & returns diarized JSON
         return httpx.Response(
             200,
             json={
@@ -71,15 +69,15 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
             },
         )
 
-    stt = GeminiTranscriber(
+    # 1) Default fallback_model is empty: never silently falls back to Gemini 3.x
+    strict_stt = GeminiTranscriber(
         api_key="test-gemini-key",
         model="gemini-transcribe-1",
-        fallback_model="gemini-3.5-transcribe",
         http_transport=httpx.MockTransport(handler),
     )
+    assert strict_stt.fallback_model == ""
 
-    # 1) Primary call uses gemini-transcribe-1 with audioTranscriptionConfig (ko-KR & customVocabulary)
-    res1 = await stt.transcribe(
+    res1 = await strict_stt.transcribe(
         wav_path,
         language="ko",
         custom_vocab=["메구미", "중급반", "Siki"],
@@ -91,14 +89,20 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
     assert audio_cfg["languageCodes"] == ["ko-KR"]
     assert set(audio_cfg["customVocabulary"]) == {"메구미", "중급반", "Siki"}
 
-    # 2) On 429 across transcribe models, cascades cleanly to gemini-3.5-flash WITH recent context hints
-    res2 = await stt.transcribe(
+    # 2) Explicit fallback model is used on 429 WITH recent context hints
+    stt_with_fallback = GeminiTranscriber(
+        api_key="test-gemini-key",
+        model="gemini-transcribe-1",
+        fallback_model="gemini-4-hydrogen",
+        http_transport=httpx.MockTransport(handler),
+    )
+    res2 = await stt_with_fallback.transcribe(
         wav_path,
         language="ko",
         custom_vocab=["시부야"],
         context_hints=["도쿄 시부야 호텔 알아보자"],
     )
-    assert res2.engine == "google:gemini-3.5-flash"
+    assert res2.engine == "google:gemini-4-hydrogen"
     assert "시부야 라멘집" in res2.full_text
     fallback_prompt = seen[-1][1]["contents"][0]["parts"][1]["text"]
     assert "도쿄 시부야 호텔 알아보자" in fallback_prompt
@@ -194,10 +198,10 @@ async def test_speakly_polisher_cleans_utterances_episodes_and_rejects_hallucina
         gemini_api_key="test-gemini-key",
         stt_polish_enabled=True,
         stt_polish_backend="gemini",
-        stt_polish_model="gemini-3.8-flash",
+        stt_polish_model="gemini-4-hydrogen",
     )
     polisher = TranscriptPolisher(settings, http_transport=httpx.MockTransport(polish_handler))
-    assert polisher.backend_name == "gemini:gemini-3.8-flash"
+    assert polisher.backend_name == "gemini:gemini-4-hydrogen"
 
     seg = TranscriptSegment(
         speaker_id="self",
@@ -233,6 +237,85 @@ async def test_speakly_polisher_cleans_utterances_episodes_and_rejects_hallucina
     )
     assert "메구미" in ep_pol and "제주도" in ep_pol
     assert call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_anthropic_claude_polisher_handles_fenced_json_and_episode_model_override(
+    tmp_path: Path,
+) -> None:
+    seen_models: list[str] = []
+
+    def claude_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://api.anthropic.com/v1/messages"
+        assert request.headers.get("x-api-key") == "sk-ant-test"
+        body = json.loads(request.content.decode("utf-8"))
+        seen_models.append(body["model"])
+        user_txt = body["messages"][0]["content"]
+        if "다듬을 segments 배열" in user_txt:
+            # Verify markdown ```json ... ``` fenced output from Claude Haiku is parsed cleanly
+            fenced = (
+                '```json\n'
+                '{"segments": ["근데 Jev 붙여놓고 내일 중급반 수업 끝나고 Claude Duet한테 물어봐야지."]}\n'
+                '```'
+            )
+            return httpx.Response(200, json={"content": [{"type": "text", "text": fenced}]})
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "polished_text": "내일 중급반 수업 끝나고 Jev와 Claude Duet 연동을 점검하자."
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                ]
+            },
+        )
+
+    settings = SikiSettings(
+        data_dir=tmp_path,
+        gemini_api_key="test-gemini-key",
+        anthropic_api_key="sk-ant-test",
+        stt_polish_enabled=True,
+        stt_polish_backend="auto",
+        stt_polish_model="claude-haiku-4-5",
+        stt_episode_polish_model="claude-sonnet-4-6",
+    )
+    polisher = TranscriptPolisher(settings, http_transport=httpx.MockTransport(claude_handler))
+    assert polisher.backend_name == "anthropic:claude-haiku-4-5"
+
+    seg = TranscriptSegment(
+        speaker_id="self",
+        is_self=True,
+        start_ms=0,
+        end_ms=2500,
+        text="어... 근데 제프 붙여놓고 내일 중국반 수업 끝나고 듀엣한테 물어봐야지",
+    )
+    out = await polisher.polish_utterance(
+        [seg],
+        confusion_pairs=[("중국반", "중급반"), ("제프", "Jev")],
+        palace_terms=["Jev", "Claude Duet"],
+    )
+    assert out.backend == "anthropic:claude-haiku-4-5"
+    assert "Jev" in out.polished_text and "중급반" in out.polished_text
+
+    ep_out = await polisher.polish_episode("어... 내일 중국반 수업 끝나고 제프랑 듀엣 연동 점검하자.")
+    assert "Jev" in ep_out and "Claude Duet" in ep_out
+    assert seen_models == ["claude-haiku-4-5", "claude-sonnet-4-6"]
+
+    # Without Anthropic key (default claude-haiku-4-5 model), auto mode must NOT fall back to Gemini 3.x
+    no_claude = SikiSettings(
+        data_dir=tmp_path,
+        gemini_api_key="test-gemini-key",
+        anthropic_api_key="",
+        stt_polish_enabled=True,
+        stt_polish_backend="auto",
+    )
+    assert TranscriptPolisher(no_claude).backend_name == "heuristic"
 
 
 @pytest.mark.asyncio
