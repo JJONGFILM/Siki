@@ -963,6 +963,25 @@ struct SikiMemoryPalaceView: View {
             }
 
             if expanded {
+                if let polished = ep.polishedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !polished.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("✨ 문맥 다듬기 본문")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(SikiColor.vermilion)
+                        Text(polished)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(SikiColor.ink)
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SikiColor.vermilionSoft.opacity(0.45))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(SikiColor.vermilionHalo, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
                 if let detail = vm.episodeDetails[ep.episodeId], !detail.transcripts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(detail.transcripts) { tr in

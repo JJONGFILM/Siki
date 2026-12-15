@@ -57,6 +57,7 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
     public var sttBackend: SikiSttBackendOption
     public var geminiApiKey: String
     public var geminiModel: String
+    public var sttPolishEnabled: Bool
     public var speakerMatchThreshold: Double
     public var analysisMode: SikiAnalysisModeOption
     public var publicBaseUrl: String
@@ -76,7 +77,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         mcpToken: String = "",
         sttBackend: SikiSttBackendOption = .gemini,
         geminiApiKey: String = "",
-        geminiModel: String = "gemini-3.5-flash-lite",
+        geminiModel: String = "gemini-3.5-transcribe",
+        sttPolishEnabled: Bool = true,
         speakerMatchThreshold: Double = 0.45,
         analysisMode: SikiAnalysisModeOption = .passthrough,
         publicBaseUrl: String = "",
@@ -96,6 +98,7 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.sttBackend = sttBackend
         self.geminiApiKey = geminiApiKey
         self.geminiModel = geminiModel
+        self.sttPolishEnabled = sttPolishEnabled
         self.speakerMatchThreshold = speakerMatchThreshold
         self.analysisMode = analysisMode
         self.publicBaseUrl = publicBaseUrl
@@ -117,7 +120,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.mcpToken = try c.decodeIfPresent(String.self, forKey: .mcpToken) ?? ""
         self.sttBackend = try c.decodeIfPresent(SikiSttBackendOption.self, forKey: .sttBackend) ?? .gemini
         self.geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
-        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-3.5-flash-lite"
+        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-3.5-transcribe"
+        self.sttPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .sttPolishEnabled) ?? true
         self.speakerMatchThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerMatchThreshold) ?? 0.45
         self.analysisMode = try c.decodeIfPresent(SikiAnalysisModeOption.self, forKey: .analysisMode) ?? .passthrough
         self.publicBaseUrl = try c.decodeIfPresent(String.self, forKey: .publicBaseUrl) ?? ""
@@ -225,6 +229,7 @@ public final class SikiDesktopConfigStore {
         env["SIKI_API_KEY"] = config.apiKey
         env["SIKI_STT_BACKEND"] = config.sttBackend.rawValue
         env["SIKI_GEMINI_STT_MODEL"] = config.geminiModel
+        env["SIKI_STT_POLISH_ENABLED"] = config.sttPolishEnabled ? "true" : "false"
         if !config.geminiApiKey.isEmpty {
             env["SIKI_GEMINI_API_KEY"] = config.geminiApiKey
         }
@@ -260,7 +265,8 @@ public final class SikiDesktopConfigStore {
             cfg.sttBackend = parsed
         }
         cfg.geminiApiKey = env["SIKI_GEMINI_API_KEY"] ?? ""
-        cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-3.5-flash-lite"
+        cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-3.5-transcribe"
+        cfg.sttPolishEnabled = (env["SIKI_STT_POLISH_ENABLED"]?.lowercased() != "false")
         if let thr = env["SIKI_SPEAKER_MATCH_THRESHOLD"], let val = Double(thr) {
             cfg.speakerMatchThreshold = val
         }

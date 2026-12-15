@@ -26,7 +26,8 @@ from siki.memory.palace import FinalizedEpisodeResult, MemoryPalaceEngine
 from siki.speaker.verifier import AudioTooShortError, SpeakerVerifier
 from siki.storage.audio_store import AudioStore
 from siki.storage.database import SikiDatabase
-from siki.stt.base import Transcriber
+from siki.stt.base import Transcriber, invoke_transcriber
+from siki.stt.polisher import TranscriptPolisher
 from siki.stt.text_sanitizer import is_hallucination_or_noise, sanitize_korean_text
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,7 @@ class AudioPipelineProcessor:
         analysis_engine: AnalysisEngine,
         memory_palace: MemoryPalaceEngine | None = None,
         fast_lane: FastLaneService | None = None,
+        polisher: TranscriptPolisher | None = None,
         proactive_runner: ProactivePrepRunner | None = None,
         webhook_notifier: HandoffWebhookNotifier | None = None,
         duet_bridge: ClaudeDuetMacBridge | None = None,
@@ -58,6 +60,7 @@ class AudioPipelineProcessor:
         self.analysis_engine = analysis_engine
         self.memory_palace = memory_palace
         self.fast_lane = fast_lane
+        self.polisher = polisher
         self.proactive_runner = proactive_runner
         self.webhook_notifier = webhook_notifier
         self.duet_bridge = duet_bridge
@@ -165,6 +168,22 @@ class AudioPipelineProcessor:
                 deleted += 1
         return deleted
 
+    def _collect_recent_utterances(self, session_id: str, *, limit: int = 4) -> list[str]:
+        open_ep = self.db.get_latest_open_episode(session_id)
+        if open_ep is None or not open_ep.transcript_ids:
+            return []
+        prior_trs = self.db.get_transcripts_by_ids(open_ep.transcript_ids[-limit:])
+        return [t.full_text.strip() for t in prior_trs if t.full_text.strip()][-limit:]
+
+    def _collect_palace_vocab(self, *, limit: int = 25) -> list[str]:
+        rooms = self.db.list_memory_rooms(limit=10)
+        terms: list[str] = []
+        for room in rooms:
+            if room.title.strip():
+                terms.append(room.title.strip())
+            terms.extend(k.strip() for k in room.keywords[:4] if k.strip())
+        return list(dict.fromkeys(terms))[:limit]
+
     async def process_chunk(
         self,
         chunk_id: str,
@@ -212,11 +231,23 @@ class AudioPipelineProcessor:
                     self.db.update_chunk_status(chunk_id, ChunkStatus.TRANSCRIBED)
                     return transcript
 
-            active_vocab = [t.term for t in self.db.list_speech_memory_terms(limit=25)]
-            stt_result = await self.transcriber.transcribe(
+            memory_terms = self.db.list_speech_memory_terms(limit=30)
+            palace_terms = self._collect_palace_vocab(limit=25)
+            active_vocab = list(dict.fromkeys([*(t.term for t in memory_terms), *palace_terms]))[:80]
+            recent_context = self._collect_recent_utterances(chunk.session_id, limit=4)
+            confusion_pairs = [
+                (wrong, term.term)
+                for term in memory_terms
+                for wrong in term.confused_forms
+                if wrong and term.term and wrong != term.term
+            ]
+
+            stt_result = await invoke_transcriber(
+                self.transcriber,
                 audio_path,
                 language=self.settings.stt_language,
                 custom_vocab=active_vocab or None,
+                context_hints=recent_context or None,
             )
             cleaned_raw = []
             for seg in stt_result.segments:
@@ -331,6 +362,22 @@ class AudioPipelineProcessor:
                 kind = ConversationKind.MONOLOGUE
             else:
                 kind = ConversationKind.CONVERSATION
+
+            # Speakly-style real-time utterance polish using recent context & personal dictionary
+            if (
+                kind != ConversationKind.BACKGROUND
+                and enriched_segments
+                and self.polisher is not None
+                and self.settings.stt_polish_enabled
+            ):
+                polish_out = await self.polisher.polish_utterance(
+                    enriched_segments,
+                    recent_utterances=recent_context,
+                    confusion_pairs=confusion_pairs,
+                    palace_terms=active_vocab,
+                )
+                enriched_segments = polish_out.segments
+                cleaned_full_text = polish_out.polished_text or cleaned_full_text
 
             transcript = Transcript(
                 transcript_id=f"tr_{uuid.uuid4().hex[:12]}",

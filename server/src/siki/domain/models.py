@@ -236,6 +236,7 @@ class ConversationEpisode(BaseModel):
     merged_into_episode_id: str | None = None
     transcript_ids: list[str] = Field(default_factory=list)
     combined_text: str = ""
+    polished_text: str = ""
     summary: str = ""
     entities: list[str] = Field(default_factory=list)
     schedule_items: list[ScheduleItem] = Field(default_factory=list)

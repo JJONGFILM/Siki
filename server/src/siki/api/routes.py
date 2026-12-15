@@ -78,10 +78,14 @@ async def health(request: Request) -> dict[str, object]:
     profiles = request.app.state.db.list_voice_profiles()
     duet_bridge = getattr(request.app.state, "duet_bridge", None)
     decision_gate = getattr(request.app.state, "decision_gate", None)
+    polisher = getattr(request.app.state, "polisher", None)
+    transcriber = getattr(request.app.state, "transcriber", None)
     return {
         "status": "ok",
         "version": "0.1.0",
         "stt_backend": settings.stt_backend,
+        "stt_engine": transcriber.name if transcriber else settings.stt_backend,
+        "stt_polish_backend": polisher.backend_name if polisher else "off",
         "analysis_mode": settings.analysis_mode,
         "decision_backend": decision_gate.name if decision_gate else settings.decision_backend,
         "fast_lane_enabled": settings.fast_lane_enabled,

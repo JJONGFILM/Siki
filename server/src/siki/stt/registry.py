@@ -28,6 +28,7 @@ def build_transcriber(settings: SikiSettings) -> Transcriber:
         return GeminiTranscriber(
             api_key=settings.gemini_api_key,
             model=settings.gemini_stt_model,
+            fallback_model=settings.gemini_stt_fallback_model,
         )
     if settings.stt_backend == "returnzero":
         return ReturnZeroTranscriber(
