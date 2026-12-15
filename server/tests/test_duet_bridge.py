@@ -486,3 +486,25 @@ def test_duet_message_without_country_has_no_locale_lines(tmp_path: Path) -> Non
     assert "쇼핑 기준" not in msg
     assert "대한민국" not in msg
     assert '• 발화 원문: "목걸이 거치대 찾아줘"\n\n' in msg
+
+
+def test_fast_lane_shopping_question_carries_korea_locale(tmp_path: Path) -> None:
+    handoff = build_handoff_envelope(
+        transcript_id="tr_loc5",
+        action_tier=ActionTier.PROACTIVE_PREP,
+        target_agent=TargetAgent.CLAUDE_DUET,
+        instruction="즉석 궁금증에 대해 핵심 답변을 간결하게 바로 알려 주세요: 저 무선 이어폰 어디서 사?",
+        source_excerpt="저 무선 이어폰 어디서 사?",
+        structured_payload={"fast_lane": True, "topic": "shopping", "recent_context": []},
+    )
+
+    lines = _locale_bridge(tmp_path).format_message(handoff).splitlines()
+    assert lines[0].startswith("[Siki 즉답 요청")
+    request_idx = next(i for i, line in enumerate(lines) if line.startswith("• 요청:"))
+    assert lines[request_idx + 1].startswith("• 기준: 사용자는 대한민국에 살아.")
+    assert lines[request_idx + 2].startswith("• 쇼핑 기준: 쿠팡, 네이버 쇼핑, 11번가처럼")
+    assert lines[request_idx + 3] == ""
+
+    plain = _locale_bridge(tmp_path, user_country="").format_message(handoff)
+    assert "• 기준" not in plain
+    assert f"• 요청: {handoff.instruction}\n\n" in plain
