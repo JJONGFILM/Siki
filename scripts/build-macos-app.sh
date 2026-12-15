@@ -145,7 +145,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>LSUIElement</key>
-  <true/>
+  <false/>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>
