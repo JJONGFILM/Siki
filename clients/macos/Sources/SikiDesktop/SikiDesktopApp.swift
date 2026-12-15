@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 final class SikiDesktopUIState: ObservableObject {
     @Published var activeTab: SikiSetupTab = .palace
+    @Published var hoveredTab: SikiSetupTab?
     @Published var menuCopiedBadge: String?
     @Published var setupToast: String?
 

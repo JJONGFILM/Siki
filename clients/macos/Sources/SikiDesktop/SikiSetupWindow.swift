@@ -10,6 +10,16 @@ enum SikiSetupTab: String, CaseIterable, Identifiable {
     case agents = "외부 에이전트"
 
     var id: String { rawValue }
+
+    var symbolName: String {
+        switch self {
+        case .palace: return "building.columns"
+        case .glossary: return "person.text.rectangle"
+        case .pairing: return "qrcode"
+        case .speech: return "waveform"
+        case .agents: return "sparkles"
+        }
+    }
 }
 
 struct SikiSetupWindow: View {
@@ -39,29 +49,48 @@ struct SikiSetupWindow: View {
             .padding(.top, 18)
             .padding(.bottom, 12)
 
-            // Segmented Tab Strip
-            HStack(spacing: 4) {
-                ForEach(SikiSetupTab.allCases) { tab in
-                    let selected = tab == uiState.activeTab
-                    Button {
-                        uiState.activeTab = tab
-                    } label: {
-                        Text(tab.rawValue)
-                            .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+            // Natural-width Top Navigation Pills (generous hit area, never stretched full width)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(SikiSetupTab.allCases) { tab in
+                        let selected = tab == uiState.activeTab
+                        let hovered = uiState.hoveredTab == tab
+                        Button {
+                            uiState.activeTab = tab
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.symbolName)
+                                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                                Text(tab.rawValue)
+                                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
+                            }
                             .foregroundStyle(selected ? SikiColor.ink : SikiColor.inkSecondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(selected ? SikiColor.ivory : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected
+                                    ? SikiColor.ivory
+                                    : (hovered ? SikiColor.subtle.opacity(0.95) : Color.clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(selected ? SikiColor.borderStrong : Color.clear, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .onHover { inside in
+                            uiState.hoveredTab = inside ? tab : (uiState.hoveredTab == tab ? nil : uiState.hoveredTab)
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 4)
             }
-            .padding(3)
-            .background(SikiColor.subtle)
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(SikiColor.border, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 11))
-            .padding(.horizontal, 20)
+            .padding(.bottom, 6)
+
+            Divider().overlay(SikiColor.border)
 
             // Tab Content
             if uiState.activeTab == .palace {
