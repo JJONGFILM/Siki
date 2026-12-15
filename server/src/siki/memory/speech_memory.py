@@ -60,6 +60,18 @@ def _strip_shared_korean_suffix(wrong: str, right: str) -> tuple[str, str]:
     return wrong, right
 
 
+def _strip_single_korean_particle(token: str) -> str:
+    for suffix in _KO_PARTICLE_SUFFIXES:
+        if len(token) > len(suffix) + 1 and token.endswith(suffix):
+            return token[: -len(suffix)]
+    return token
+
+
+def _is_particle_only_edit(wrong: str, right: str) -> bool:
+    """Ignore edits where only a trailing Korean particle changed (e.g. 군만두를 -> 군만두가)."""
+    return _strip_single_korean_particle(wrong) == _strip_single_korean_particle(right)
+
+
 def extract_correction_pairs(original_text: str, corrected_text: str) -> list[CorrectionPair]:
     """Extract learned (wrong -> right) term pairs from a user's transcript edit."""
     orig_tokens = [_clean_token(t) for t in original_text.split()]
@@ -81,7 +93,14 @@ def extract_correction_pairs(original_text: str, corrected_text: str) -> list[Co
         if len(orig_slice) == len(corr_slice):
             for w_raw, r_raw in zip(orig_slice, corr_slice):
                 w, r = _strip_shared_korean_suffix(w_raw, r_raw)
-                if w and r and w != r and len(r) >= 2:
+                if (
+                    w
+                    and r
+                    and w != r
+                    and len(w) >= 2
+                    and len(r) >= 2
+                    and not _is_particle_only_edit(w, r)
+                ):
                     key = (w, r)
                     if key not in seen:
                         seen.add(key)
@@ -90,7 +109,13 @@ def extract_correction_pairs(original_text: str, corrected_text: str) -> list[Co
             # Multi-token phrase replacement (e.g., "오픈 소스" -> "오픈소스")
             w_phrase = " ".join(orig_slice).strip()
             r_phrase = " ".join(corr_slice).strip()
-            if w_phrase and r_phrase and w_phrase != r_phrase and len(r_phrase) <= 24:
+            if (
+                w_phrase
+                and r_phrase
+                and w_phrase != r_phrase
+                and len(w_phrase) >= 2
+                and len(r_phrase) <= 24
+            ):
                 key = (w_phrase, r_phrase)
                 if key not in seen:
                     seen.add(key)

@@ -140,13 +140,14 @@ class JevDecisionGate(DecisionGate):
             "is_instant_curiosity": {
                 "type": "noul",
                 "instructions": (
-                    "The user just spoke in Korean during everyday conversation. "
-                    "Use `recent_context` to resolve pronouns like '거기', '그 사람', or '그거'. "
-                    "Are they genuinely wondering about a factual lookup, word meaning/translation "
-                    "(e.g., '메구미가 한국어로 뭐지?', '그 배우 이름이 뭐더라?'), store/break hours "
-                    "(e.g., '거기 브레이크 타임 몇 시까지지?'), weather, or specific info to answer now? "
-                    "Return low probability for rhetorical complaints ('이게 뭐야 진짜', '날씨 왜 이래'), "
-                    "casual scheduling checks ('40분에 출발?'), greetings, or long-term travel brainstorming."
+                    "The user is in everyday conversation with humans and does NOT talk to the AI unless "
+                    "they explicitly call '시키' / '시키야'. Use `recent_context` to resolve pronouns. "
+                    "Return high probability ONLY if they explicitly ask Siki ('시키야 ...') OR genuinely "
+                    "wonder aloud about a factual lookup/word meaning/store hours "
+                    "('메구미가 한국어로 뭐지?', '그 배우 이름이 뭐더라?', '거기 몇 시까지지?'). "
+                    "Return LOW probability for 2nd-person questions spoken to another person "
+                    "('찾는 게 너의 목적이야?', '너 컴퓨터? 뭐야?', '아, 그래요?'), "
+                    "rhetorical complaints ('이게 뭐야 진짜'), casual scheduling checks, or chit-chat."
                 ),
             },
             "is_urgent_action": {
@@ -210,6 +211,26 @@ class JevDecisionGate(DecisionGate):
                 reason="single_utterance_no_previous",
             )
 
+        gap_minutes: float | None = None
+        if previous_episode is not None and current_transcripts:
+            gap_minutes = max(
+                0.0,
+                round(
+                    (current_transcripts[0].created_at - previous_episode.ended_at).total_seconds()
+                    / 60.0,
+                    1,
+                ),
+            )
+            # Guard: a tiny 1-line remark separated by >=10 minutes with zero shared keywords
+            # should never swallow an unrelated later conversation.
+            prev_text = previous_episode.combined_text.strip()
+            curr_text = " ".join(t.full_text.strip() for t in current_transcripts)
+            if gap_minutes >= 10.0 and len(prev_text) < 28:
+                prev_kw = set(extract_salient_keywords(prev_text, max_terms=6))
+                curr_kw = set(extract_salient_keywords(curr_text, max_terms=10))
+                if not (prev_kw & curr_kw):
+                    previous_episode = None
+
         indexed = [
             {"index": i, "text": t.full_text.strip()}
             for i, t in enumerate(current_transcripts)
@@ -222,6 +243,7 @@ class JevDecisionGate(DecisionGate):
                     "domain": previous_episode.topic_bucket,
                     "summary": previous_episode.summary,
                     "tail_text": previous_episode.combined_text[-350:],
+                    "gap_minutes": gap_minutes,
                 }
                 if previous_episode
                 else None
@@ -254,13 +276,20 @@ class JevDecisionGate(DecisionGate):
         if previous_episode is not None:
             questions["prev_relation"] = {
                 "type": "choice",
-                "instructions": "How do `current_utterances` relate to `previous_episode`?",
+                "instructions": (
+                    "How do `current_utterances` relate to `previous_episode`? "
+                    "When in doubt or when topics do not clearly share the same subject/entity/plan, "
+                    "choose `new`."
+                ),
                 "criteria": {
                     "continue": (
-                        "Continues, refines, adds constraints to, or revises the same topic/plan "
-                        "as `previous_episode`."
+                        "Clearly continues, refines, adds constraints to, or revises the EXACT same "
+                        "topic, subject, or plan as `previous_episode`."
                     ),
-                    "new": "Starts an unrelated new topic distinct from `previous_episode`.",
+                    "new": (
+                        "Starts a distinct or unrelated topic, or has no clear shared subject with "
+                        "`previous_episode`."
+                    ),
                 },
             }
 
@@ -282,7 +311,7 @@ class JevDecisionGate(DecisionGate):
 
             if previous_episode is not None:
                 rel, rel_conf = self._choice_result(answers, "prev_relation")
-                if rel == "continue" and rel_conf >= 0.55:
+                if rel == "continue" and rel_conf >= 0.78:
                     return ContinuityDecision(
                         action=ContinuityAction.CONTINUE,
                         confidence=round(rel_conf, 3),

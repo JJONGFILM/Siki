@@ -34,27 +34,42 @@ class PolishResult:
     backend: str
 
 
+def _safe_confusion_pairs(
+    confusion_pairs: list[tuple[str, str]] | None,
+) -> list[tuple[str, str]]:
+    """Filter out overly short (1-char) confusion sources that cause substring corruption."""
+    if not confusion_pairs:
+        return []
+    return [
+        (w.strip(), r.strip())
+        for w, r in confusion_pairs
+        if len(w.strip()) >= 2 and len(r.strip()) >= 2 and w.strip() != r.strip()
+    ]
+
+
 def apply_heuristic_polish(
     text: str,
     *,
     confusion_pairs: list[tuple[str, str]] | None = None,
 ) -> str:
-    """Zero-latency deterministic Korean cleanup: learned confusion pairs + stutter/filler removal."""
+    """Zero-latency deterministic Korean cleanup: safe confusion pairs + stutter/filler removal."""
     out = (text or "").strip()
     if not out:
         return ""
 
-    # Apply learned Week-1 calibration confusion pairs (longest wrong form first)
-    if confusion_pairs:
-        ordered_pairs = sorted(
-            ((w.strip(), r.strip()) for w, r in confusion_pairs if w.strip() and r.strip() and w != r),
-            key=lambda pair: -len(pair[0]),
-        )
+    # Apply only >=2-char confusion pairs at word-start boundaries (never corrupt substrings like 뭐→여보)
+    safe_pairs = _safe_confusion_pairs(confusion_pairs)
+    if safe_pairs:
+        ordered_pairs = sorted(safe_pairs, key=lambda pair: -len(pair[0]))
         for wrong, right in ordered_pairs:
             if wrong.isascii():
                 out = re.sub(rf"\b{re.escape(wrong)}\b", right, out, flags=re.IGNORECASE)
             else:
-                out = out.replace(wrong, right)
+                out = re.sub(
+                    rf"(?<![가-힣A-Za-z0-9]){re.escape(wrong)}",
+                    right,
+                    out,
+                )
 
     out = _FILLER_LEADING.sub("", out)
     out = _FILLER_INLINE.sub(" ", out)
@@ -168,17 +183,24 @@ class TranscriptPolisher:
                 backend="off",
             )
 
-        # Always start with deterministic confusion-pair + filler cleanup
-        heur_segments = [
-            s.model_copy(update={"text": apply_heuristic_polish(s.text, confusion_pairs=confusion_pairs)})
+        safe_pairs = _safe_confusion_pairs(confusion_pairs)
+        backend = self.backend_name
+
+        # Filler-only cleanup for LLM input (NEVER blindly pre-replace confusion pairs before LLM!)
+        llm_input_segments = [
+            s.model_copy(update={"text": apply_heuristic_polish(s.text, confusion_pairs=None)})
             for s in segments
         ]
-        heur_segments = [s for s in heur_segments if s.text.strip()]
-        if not heur_segments:
-            heur_segments = segments
+        llm_input_segments = [s for s in llm_input_segments if s.text.strip()] or segments
+
+        # Full deterministic heuristic fallback (used only when LLM is off/unavailable/fails)
+        heur_segments = [
+            s.model_copy(update={"text": apply_heuristic_polish(s.text, confusion_pairs=safe_pairs)})
+            for s in segments
+        ]
+        heur_segments = [s for s in heur_segments if s.text.strip()] or segments
         heur_text = " ".join(s.text for s in heur_segments).strip()
 
-        backend = self.backend_name
         if backend == "heuristic" or len(raw_text) < 4:
             return PolishResult(
                 segments=heur_segments,
@@ -190,15 +212,15 @@ class TranscriptPolisher:
 
         try:
             polished_texts = await self._polish_segments_llm(
-                heur_segments,
+                llm_input_segments,
                 recent_utterances=recent_utterances or [],
-                confusion_pairs=confusion_pairs or [],
+                confusion_pairs=safe_pairs,
                 palace_terms=palace_terms or [],
                 entity_profiles=entity_profiles or [],
             )
-            if polished_texts and len(polished_texts) == len(heur_segments):
+            if polished_texts and len(polished_texts) == len(llm_input_segments):
                 final_segs: list[TranscriptSegment] = []
-                for orig_seg, new_txt in zip(heur_segments, polished_texts, strict=True):
+                for orig_seg, new_txt in zip(llm_input_segments, polished_texts, strict=True):
                     clean_new = new_txt.strip()
                     chosen = clean_new if _is_safe_polish(orig_seg.text, clean_new) else orig_seg.text
                     final_segs.append(orig_seg.model_copy(update={"text": chosen}))
@@ -236,8 +258,14 @@ class TranscriptPolisher:
         if not raw or not self.settings.stt_polish_enabled or self.settings.stt_polish_backend == "off":
             return raw
 
+        safe_pairs = _safe_confusion_pairs(confusion_pairs)
+        llm_input = "\n".join(
+            apply_heuristic_polish(line, confusion_pairs=None)
+            for line in raw.splitlines()
+            if line.strip()
+        ).strip() or raw
         heur = "\n".join(
-            apply_heuristic_polish(line, confusion_pairs=confusion_pairs)
+            apply_heuristic_polish(line, confusion_pairs=safe_pairs)
             for line in raw.splitlines()
             if line.strip()
         ).strip() or raw
@@ -247,8 +275,8 @@ class TranscriptPolisher:
             return heur
 
         pair_hint = (
-            ", ".join(f"{w}→{r}" for w, r in (confusion_pairs or [])[:30])
-            if confusion_pairs
+            ", ".join(f"{w}→{r}" for w, r in safe_pairs[:30])
+            if safe_pairs
             else ""
         )
         vocab_hint = ", ".join(list(dict.fromkeys(palace_terms or []))[:40])
@@ -262,10 +290,10 @@ class TranscriptPolisher:
             "반말 문장을 존댓말('~요', '~습니다', '나→저')로 바꾸거나, "
             "중간에 존댓말이 한 문장 섞여 있다고 나머지 반말까지 존댓말로 통일하지 마세요. "
             "말끝이 끊긴 문장에 원문에 없는 서술어('~다녀요' 등)를 임의로 덧붙이지 마세요.\n"
-            "2) [음운·문맥 기반 적극 유추 복원] 한국어 STT는 발음이 뭉개지거나 비슷한 발음의 단어로 "
-            "잘못 받아적는 경우가 많습니다. 대화 앞뒤 전체 맥락과 [등록된 인물·고유명사 사전]을 적극 활용해, "
-            "문맥상 어색하고 발음이 유사한 오인식 단어(이름, 별명, 전문용어, 한영 혼용, 일상 어휘)를 "
-            "원래 의도한 자연스러운 한국어 표현으로 복원하세요.\n"
+            "2) [음운·문맥 기반 복원 · 과잉 교정 금지] 대화 앞뒤 전체 맥락과 [등록된 인물·고유명사 사전]을 "
+            "활용해 문맥상 어색하고 발음이 유사한 STT 오인식만 원래 표현으로 복원하세요. "
+            "원문이 이미 문맥상 자연스럽고 말이 되면 절대 다른 단어로 바꾸지 마세요. "
+            "[사용자 혼동 단어 참고]는 과거 사례일 뿐이므로 문맥상 맞을 때만 선택적으로 적용하세요.\n"
             "3) '어...', '음...', '그...' 같은 불필요한 추임새와 반복 더듬기를 제거하고 "
             "자연스러운 띄어쓰기와 문장부호를 적용하세요.\n"
             "4) 말하다 즉석에서 정정한 표현('도쿄... 아니 제주도로')은 의도가 자연스럽게 읽히게 정리하되, "
@@ -278,11 +306,11 @@ class TranscriptPolisher:
         if room_context.strip():
             ctx_parts.append(f"[관련 기억 궁전 맥락]\n{room_context.strip()[:600]}")
         if pair_hint:
-            ctx_parts.append(f"[사용자 혼동 단어 교정 사전]\n{pair_hint}")
+            ctx_parts.append(f"[사용자 혼동 단어 참고(문맥 일치 시에만 적용)]\n{pair_hint}")
         if vocab_hint:
             ctx_parts.append(f"[고유명사·키워드]\n{vocab_hint}")
         ctx_block = ("\n\n".join(ctx_parts) + "\n\n") if ctx_parts else ""
-        user_prompt = f"{ctx_block}[전체 대화 원문]\n{heur}"
+        user_prompt = f"{ctx_block}[전체 대화 원문]\n{llm_input}"
 
         try:
             parsed = await self._call_json_llm(system_prompt, user_prompt, for_episode=True)
