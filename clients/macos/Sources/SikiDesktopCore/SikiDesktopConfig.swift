@@ -77,7 +77,7 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         mcpToken: String = "",
         sttBackend: SikiSttBackendOption = .gemini,
         geminiApiKey: String = "",
-        geminiModel: String = "gemini-3.5-transcribe",
+        geminiModel: String = "gemini-transcribe-1",
         sttPolishEnabled: Bool = true,
         speakerMatchThreshold: Double = 0.45,
         analysisMode: SikiAnalysisModeOption = .passthrough,
@@ -120,7 +120,7 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.mcpToken = try c.decodeIfPresent(String.self, forKey: .mcpToken) ?? ""
         self.sttBackend = try c.decodeIfPresent(SikiSttBackendOption.self, forKey: .sttBackend) ?? .gemini
         self.geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
-        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-3.5-transcribe"
+        self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-transcribe-1"
         self.sttPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .sttPolishEnabled) ?? true
         self.speakerMatchThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerMatchThreshold) ?? 0.45
         self.analysisMode = try c.decodeIfPresent(SikiAnalysisModeOption.self, forKey: .analysisMode) ?? .passthrough
@@ -265,7 +265,7 @@ public final class SikiDesktopConfigStore {
             cfg.sttBackend = parsed
         }
         cfg.geminiApiKey = env["SIKI_GEMINI_API_KEY"] ?? ""
-        cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-3.5-transcribe"
+        cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-transcribe-1"
         cfg.sttPolishEnabled = (env["SIKI_STT_POLISH_ENABLED"]?.lowercased() != "false")
         if let thr = env["SIKI_SPEAKER_MATCH_THRESHOLD"], let val = Double(thr) {
             cfg.speakerMatchThreshold = val

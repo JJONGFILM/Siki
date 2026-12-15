@@ -19,6 +19,7 @@ from siki.stt.cloud_plugins import GeminiTranscriber
 from siki.stt.polisher import TranscriptPolisher
 
 MODELS = [
+    "gemini-transcribe-1",
     "gemini-3.5-transcribe",
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",

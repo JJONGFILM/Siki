@@ -30,7 +30,7 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         seen.append((request.url.path, body))
-        if "gemini-3.5-transcribe" in request.url.path:
+        if "gemini-transcribe-1" in request.url.path:
             if len(seen) == 1:
                 return httpx.Response(
                     200,
@@ -41,7 +41,9 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
                     },
                 )
             return httpx.Response(429, json={"error": {"code": 429, "message": "quota"}})
-        # Fallback gemini-3.8-flash receives context_hints & returns diarized JSON
+        if "gemini-3.5-transcribe" in request.url.path:
+            return httpx.Response(429, json={"error": {"code": 429, "message": "quota"}})
+        # Final fallback gemini-3.5-flash receives context_hints & returns diarized JSON
         return httpx.Response(
             200,
             json={
@@ -71,32 +73,32 @@ async def test_gemini_35_transcribe_uses_audio_transcription_config_and_falls_ba
 
     stt = GeminiTranscriber(
         api_key="test-gemini-key",
-        model="gemini-3.5-transcribe",
-        fallback_model="gemini-3.8-flash",
+        model="gemini-transcribe-1",
+        fallback_model="gemini-3.5-transcribe",
         http_transport=httpx.MockTransport(handler),
     )
 
-    # 1) Primary call uses audioTranscriptionConfig with ko-KR & customVocabulary
+    # 1) Primary call uses gemini-transcribe-1 with audioTranscriptionConfig (ko-KR & customVocabulary)
     res1 = await stt.transcribe(
         wav_path,
         language="ko",
         custom_vocab=["메구미", "중급반", "Siki"],
         context_hints=["일본 애니 보다가 나왔어"],
     )
-    assert res1.engine == "google:gemini-3.5-transcribe"
+    assert res1.engine == "google:gemini-transcribe-1"
     assert res1.full_text == "메구미가 한국어로 뭐지?"
     audio_cfg = seen[0][1]["generationConfig"]["audioTranscriptionConfig"]
     assert audio_cfg["languageCodes"] == ["ko-KR"]
     assert set(audio_cfg["customVocabulary"]) == {"메구미", "중급반", "Siki"}
 
-    # 2) On 429, falls back seamlessly to gemini-3.8-flash WITH recent context hints injected
+    # 2) On 429 across transcribe models, cascades cleanly to gemini-3.5-flash WITH recent context hints
     res2 = await stt.transcribe(
         wav_path,
         language="ko",
         custom_vocab=["시부야"],
         context_hints=["도쿄 시부야 호텔 알아보자"],
     )
-    assert res2.engine == "google:gemini-3.8-flash"
+    assert res2.engine == "google:gemini-3.5-flash"
     assert "시부야 라멘집" in res2.full_text
     fallback_prompt = seen[-1][1]["contents"][0]["parts"][1]["text"]
     assert "도쿄 시부야 호텔 알아보자" in fallback_prompt

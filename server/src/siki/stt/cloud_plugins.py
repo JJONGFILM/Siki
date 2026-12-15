@@ -156,17 +156,18 @@ class ClovaSpeechTranscriber(Transcriber):
 
 
 class GeminiTranscriber(Transcriber):
-    """Google Gemini Korean STT plugin supporting `gemini-3.5-transcribe` (native
-    `audioTranscriptionConfig`) and multimodal `gemini-3.8-flash` diarization + 429 fallback.
+    """Google Gemini Korean STT plugin supporting `gemini-transcribe-1` / `gemini-3.5-transcribe`
+    (native `audioTranscriptionConfig`) with automatic 429 fallback to `gemini-3.5-flash`.
     """
 
     BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-    DEFAULT_FALLBACK_MODEL = "gemini-3.5-flash"
+    DEFAULT_FALLBACK_MODEL = "gemini-3.5-transcribe"
+    FINAL_MULTIMODAL_FALLBACK = "gemini-3.5-flash"
 
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-3.5-transcribe",
+        model: str = "gemini-transcribe-1",
         fallback_model: str = DEFAULT_FALLBACK_MODEL,
         http_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -372,47 +373,63 @@ class GeminiTranscriber(Transcriber):
             pass
 
         audio_b64 = base64.b64encode(raw_bytes).decode("ascii")
+        candidate_models: list[str] = [self.model]
+        if self.fallback_model and self.fallback_model not in candidate_models:
+            candidate_models.append(self.fallback_model)
+        if (
+            self.fallback_model
+            and self.FINAL_MULTIMODAL_FALLBACK not in candidate_models
+        ):
+            candidate_models.append(self.FINAL_MULTIMODAL_FALLBACK)
+
         used_model = self.model
+        raw_out = ""
+        was_diarized = False
         async with httpx.AsyncClient(timeout=60.0, transport=self._http_transport) as client:
-            try:
-                raw_out, was_diarized = await self._call_model(
-                    client,
-                    self.model,
-                    mime_type=mime_type,
-                    audio_b64=audio_b64,
-                    language=language,
-                    custom_vocab=custom_vocab,
-                    context_hints=context_hints,
-                )
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code in (500, 502, 503, 504):
-                    await asyncio.sleep(1.0)
+            last_exc: Exception | None = None
+            for idx, model_name in enumerate(candidate_models):
+                used_model = model_name
+                try:
                     raw_out, was_diarized = await self._call_model(
                         client,
-                        self.model,
+                        model_name,
                         mime_type=mime_type,
                         audio_b64=audio_b64,
                         language=language,
                         custom_vocab=custom_vocab,
                         context_hints=context_hints,
                     )
-                elif (
-                    exc.response.status_code in (400, 404, 429)
-                    and self.fallback_model
-                    and self.fallback_model != self.model
-                ):
-                    used_model = self.fallback_model
-                    raw_out, was_diarized = await self._call_model(
-                        client,
-                        self.fallback_model,
-                        mime_type=mime_type,
-                        audio_b64=audio_b64,
-                        language=language,
-                        custom_vocab=custom_vocab,
-                        context_hints=context_hints,
-                    )
-                else:
-                    raise
+                    last_exc = None
+                    break
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    if exc.response.status_code in (500, 502, 503, 504):
+                        await asyncio.sleep(1.0)
+                        try:
+                            raw_out, was_diarized = await self._call_model(
+                                client,
+                                model_name,
+                                mime_type=mime_type,
+                                audio_b64=audio_b64,
+                                language=language,
+                                custom_vocab=custom_vocab,
+                                context_hints=context_hints,
+                            )
+                            last_exc = None
+                            break
+                        except httpx.HTTPStatusError as retry_exc:
+                            last_exc = retry_exc
+                            if idx + 1 >= len(candidate_models):
+                                raise
+                    elif (
+                        exc.response.status_code in (400, 404, 429)
+                        and idx + 1 < len(candidate_models)
+                    ):
+                        continue
+                    else:
+                        raise
+            if last_exc is not None:
+                raise last_exc
 
         segments: list[RawSegment] = []
         if was_diarized:

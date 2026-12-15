@@ -251,8 +251,8 @@ struct SikiSetupWindow: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SikiColor.inkSecondary)
                         Picker("Gemini 전사 모델", selection: $manager.config.geminiModel) {
-                            Text("gemini-3.5-transcribe (전사 전용 · 추천)").tag("gemini-3.5-transcribe")
-                            Text("gemini-3.8-flash (최신 풀 모델 · 화자 분리)").tag("gemini-3.8-flash")
+                            Text("gemini-transcribe-1 (최신 전사 전용 · 추천)").tag("gemini-transcribe-1")
+                            Text("gemini-3.5-transcribe (전사 전용)").tag("gemini-3.5-transcribe")
                             Text("gemini-3.5-flash (표준 · 화자 분리)").tag("gemini-3.5-flash")
                             Text("gemini-3.5-flash-lite (초경량)").tag("gemini-3.5-flash-lite")
                         }
