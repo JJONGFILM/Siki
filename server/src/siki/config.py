@@ -50,8 +50,8 @@ class SikiSettings(BaseSettings):
     anthropic_api_key: str = ""
     stt_polish_enabled: bool = True
     stt_polish_backend: Literal["auto", "anthropic", "gemini", "openai_compat", "off"] = "auto"
-    stt_polish_model: str = "claude-haiku-4-5"
-    stt_episode_polish_model: str = ""
+    stt_polish_model: str = "claude-haiku-5-5"
+    stt_episode_polish_model: str = "claude-sonnet-5-5"
     stt_polish_timeout_seconds: float = Field(default=12.0, ge=1.0, le=60.0)
 
     # Speaker verification policy (empirically calibrated with 3D-Speaker Cam++ ONNX)
