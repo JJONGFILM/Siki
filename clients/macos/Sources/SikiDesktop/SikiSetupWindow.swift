@@ -278,6 +278,25 @@ struct SikiSetupWindow: View {
                     .buttonStyle(.plain)
                 }
 
+                if manager.config.sttBackend == .mai {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Azure Speech 엔드포인트")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        TextField("https://이름.cognitiveservices.azure.com", text: $manager.config.azureSpeechEndpoint)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+
+                        Text("Azure Speech 키")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SikiColor.inkSecondary)
+                        SecureField("키 1 또는 키 2", text: $manager.config.azureSpeechKey)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 12, design: .monospaced))
+                    }
+                    .padding(.top, 4)
+                }
+
                 if manager.config.sttBackend == .gemini {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Gemini 전사 모델")

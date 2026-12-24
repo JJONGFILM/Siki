@@ -208,6 +208,8 @@ class MaiTranscriber(Transcriber):
                 "modelOptions": {"timestamps": "segment"},
             },
             "diarization": {"enabled": True},
+            # Masked words ("**") would be rewritten into something never said by the polisher
+            "profanityFilterMode": "None",
         }
         phrases = list(dict.fromkeys(v.strip() for v in custom_vocab or [] if v.strip()))
         if phrases:
