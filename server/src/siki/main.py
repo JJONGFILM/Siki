@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -33,6 +34,8 @@ from siki.storage.database import SikiDatabase
 from siki.stt.base import Transcriber
 from siki.stt.polisher import TranscriptPolisher
 from siki.stt.registry import build_transcriber
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(
@@ -117,6 +120,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        _raise_open_file_limit()
         await processor.start()
         try:
             if mcp_http_app is not None:
@@ -160,6 +164,26 @@ def create_app(
     if cfg.mcp_token:
         app.add_middleware(_RemoteTunnelIngressGuard, mcp_token=cfg.mcp_token)
     return app
+
+
+def _raise_open_file_limit(target: int = 8192) -> None:
+    """Lift launchd's 256-descriptor default.
+
+    Once descriptors run out, every upload fails, and uvloop leaks the descriptors of each
+    subprocess it cannot spawn, so the server never recovers without a restart.
+    """
+    try:
+        import resource
+    except ImportError:  # Windows
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    wanted = target if hard == resource.RLIM_INFINITY else min(target, hard)
+    if soft == resource.RLIM_INFINITY or soft >= wanted:
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+    except (OSError, ValueError):
+        logger.warning("Could not raise open file limit from %d to %d", soft, wanted, exc_info=True)
 
 
 class _RemoteTunnelIngressGuard:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -71,3 +73,83 @@ async def test_audio_survives_stt_crash_and_deduplicates_retries(settings: SikiS
         assert chunk_id in recovered_ids
 
     app.state.db.close()
+
+
+class RateLimitedTranscriber(Transcriber):
+    """Returns 429 for the first `failures` calls, like a Gemini per-minute quota."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.seen: list[str] = []
+
+    @property
+    def name(self) -> str:
+        return "rate-limited:stt"
+
+    async def transcribe(self, audio_path: Path, *, language: str = "ko", custom_vocab=None) -> STTResult:
+        self.seen.append(audio_path.stem)
+        if len(self.seen) <= self.failures:
+            request = httpx.Request("POST", "https://stt.example/transcribe")
+            response = httpx.Response(429, request=request, text="quota exceeded per minute")
+            response.raise_for_status()
+        return STTResult(engine=self.name, language="ko-KR", full_text="", segments=[])
+
+
+async def _upload(client: httpx.AsyncClient, settings: SikiSettings, index: int) -> str:
+    started = datetime(2026, 12, 21, 4, index, tzinfo=UTC)
+    resp = await client.post(
+        "/v1/chunks/upload",
+        headers={"X-API-Key": settings.api_key},
+        data={
+            "session_id": "sess_1",
+            "client_chunk_id": f"wal_{index}",
+            "duration_seconds": "1.2",
+            "started_at": started.isoformat(),
+            "ended_at": (started + timedelta(seconds=1.2)).isoformat(),
+        },
+        files={"audio": ("seg.wav", make_wav_bytes(duration_seconds=1.2), "audio/wav")},
+    )
+    assert resp.status_code == 202
+    return resp.json()["chunk_id"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_chunks_are_retried_in_capture_order(
+    settings: SikiSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("siki.pipeline.processor.STT_RETRY_DELAYS_SECONDS", (0.0, 0.0, 0.0))
+    stt = RateLimitedTranscriber(failures=2)
+    app = create_app(settings, transcriber=stt, mount_mcp=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        first = await _upload(client, settings, 1)
+        second = await _upload(client, settings, 2)
+        await asyncio.wait_for(app.state.processor._queue.join(), timeout=5)
+
+        assert stt.seen == [first, first, first, second]
+        for chunk_id in (first, second):
+            assert app.state.db.get_chunk(chunk_id).status == ChunkStatus.TRANSCRIBED
+
+
+@pytest.mark.asyncio
+async def test_restart_recovers_failed_chunks_but_not_expired_ones(settings: SikiSettings) -> None:
+    app = create_app(settings, transcriber=CrashingTranscriber(), mount_mcp=False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        later = await _upload(client, settings, 2)
+        earlier = await _upload(client, settings, 1)
+        expired = await _upload(client, settings, 0)
+    db = app.state.db
+    for chunk_id in (later, earlier, expired):
+        db.update_chunk_status(chunk_id, ChunkStatus.FAILED, "429 Too Many Requests")
+    db._conn.execute("UPDATE audio_chunks SET audio_path = NULL WHERE chunk_id = ?", (expired,))
+    db._conn.commit()
+    db.close()
+
+    stt = RateLimitedTranscriber(failures=0)
+    restarted = create_app(settings, transcriber=stt, mount_mcp=False)
+    async with restarted.router.lifespan_context(restarted):
+        await asyncio.wait_for(restarted.state.processor._queue.join(), timeout=5)
+        assert stt.seen == [earlier, later]
+        assert restarted.state.db.get_chunk(earlier).status == ChunkStatus.TRANSCRIBED

@@ -7,6 +7,8 @@ import logging
 import uuid
 from pathlib import Path
 
+import httpx
+
 from siki.analysis.duet_bridge import ClaudeDuetMacBridge
 from siki.analysis.engine import AnalysisEngine
 from siki.analysis.proactive_runner import ProactivePrepRunner
@@ -32,6 +34,23 @@ from siki.stt.polisher import TranscriptPolisher
 from siki.stt.text_sanitizer import is_hallucination_or_noise, sanitize_korean_text
 
 logger = logging.getLogger(__name__)
+
+# Waits between STT attempts when the provider is rate limited or unreachable (~9 min total).
+# The worker holds its queue meanwhile so chunks keep reaching episodes in capture order.
+STT_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
+
+
+def is_transient_stt_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (408, 429, 500, 502, 503, 504)
+    return isinstance(exc, httpx.TransportError)
+
+
+def _describe_error(exc: Exception) -> str:
+    text = str(exc) or repr(exc)
+    if isinstance(exc, httpx.HTTPStatusError):
+        text = f"{text} | {' '.join(exc.response.text.split())[:400]}"
+    return text
 
 
 class AudioPipelineProcessor:
@@ -68,6 +87,8 @@ class AudioPipelineProcessor:
         self.duet_bridge = duet_bridge
         self.suppression = suppression
         self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._retryable: set[str] = set()
+        self._deferred: list[str] = []
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._worker_task: asyncio.Task[None] | None = None
         self._retention_task: asyncio.Task[None] | None = None
@@ -77,10 +98,9 @@ class AudioPipelineProcessor:
         self._queue.put_nowait(chunk_id)
 
     async def start(self) -> None:
-        # Recover stored or interrupted-processing chunks from before a restart
-        for pending in self.db.list_pending_chunks(limit=1000):
-            if pending.status in (ChunkStatus.STORED, ChunkStatus.PROCESSING):
-                self._queue.put_nowait(pending.chunk_id)
+        # Recover stored, interrupted or failed chunks whose audio is still within retention
+        for pending in self.db.list_pending_chunks():
+            self.enqueue(pending.chunk_id)
         self._worker_task = asyncio.create_task(self._worker_loop(), name="siki-pipeline-worker")
         self._retention_task = asyncio.create_task(self._retention_loop(), name="siki-retention-sweeper")
         if self.memory_palace is not None and self.settings.memory_palace_enabled:
@@ -148,16 +168,33 @@ class AudioPipelineProcessor:
         while True:
             chunk_id = await self._queue.get()
             try:
-                await self.process_chunk(chunk_id)
+                await self._process_with_retry(chunk_id)
             except Exception:
                 logger.exception("Unhandled error while processing chunk %s", chunk_id)
             finally:
                 self._queue.task_done()
 
+    async def _process_with_retry(self, chunk_id: str) -> None:
+        await self.process_chunk(chunk_id)
+        for delay in STT_RETRY_DELAYS_SECONDS:
+            if chunk_id not in self._retryable:
+                return
+            await asyncio.sleep(delay)
+            await self.process_chunk(chunk_id)
+        if chunk_id in self._retryable:
+            self._deferred.append(chunk_id)
+
+    def _requeue_deferred(self) -> None:
+        """Give chunks that outlasted every retry another round (runs with the retention sweep)."""
+        deferred, self._deferred = self._deferred, []
+        for chunk_id in deferred:
+            self.enqueue(chunk_id)
+
     async def _retention_loop(self) -> None:
         while True:
             try:
                 self.sweep_expired_audio()
+                self._requeue_deferred()
             except Exception:
                 logger.exception("Retention sweep failed")
             await asyncio.sleep(self.settings.retention_sweep_interval_seconds)
@@ -218,6 +255,7 @@ class AudioPipelineProcessor:
         bypass_pre_gate: bool = False,
         flush_episode: bool = False,
     ) -> Transcript | None:
+        self._retryable.discard(chunk_id)
         chunk = self.db.get_chunk(chunk_id)
         if not chunk or not chunk.audio_path:
             return None
@@ -299,13 +337,18 @@ class AudioPipelineProcessor:
                 if wrong and term.term and wrong != term.term
             ]
 
-            stt_result = await invoke_transcriber(
-                self.transcriber,
-                audio_path,
-                language=self.settings.stt_language,
-                custom_vocab=active_vocab or None,
-                context_hints=recent_context or None,
-            )
+            try:
+                stt_result = await invoke_transcriber(
+                    self.transcriber,
+                    audio_path,
+                    language=self.settings.stt_language,
+                    custom_vocab=active_vocab or None,
+                    context_hints=recent_context or None,
+                )
+            except Exception as exc:
+                if is_transient_stt_error(exc):
+                    self._retryable.add(chunk_id)
+                raise
             cleaned_raw = []
             for seg in stt_result.segments:
                 clean_seg_text = sanitize_korean_text(seg.text)
@@ -484,5 +527,7 @@ class AudioPipelineProcessor:
             return transcript
         except Exception as exc:
             # Capture durability invariant: keep audio file & chunk record intact on STT failure!
-            self.db.update_chunk_status(chunk_id, ChunkStatus.FAILED, str(exc))
+            error = _describe_error(exc)
+            logger.warning("Processing failed for chunk %s: %s", chunk_id, error)
+            self.db.update_chunk_status(chunk_id, ChunkStatus.FAILED, error)
             return None

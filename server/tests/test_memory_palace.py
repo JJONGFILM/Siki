@@ -385,3 +385,39 @@ async def test_silence_gap_auto_flushes_and_manual_episode_merge_and_curiosity_g
     assert noise.is_instant_curiosity is False
 
     app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_late_backlog_chunk_does_not_join_the_live_episode(tmp_path: Path) -> None:
+    settings = SikiSettings(
+        data_dir=tmp_path / "palace_late",
+        api_key="palace-key",
+        stt_backend="mock",
+        speaker_backend="spectral",
+        analysis_mode="passthrough",
+        episode_silence_seconds=75.0,
+    )
+    stt = ScriptedTranscriber(["오늘 저녁에 김치찌개 끓여 먹자.", "사흘 전에 세탁기 필터 청소했어."])
+    app = create_app(settings, transcriber=stt, mount_mcp=False)
+    wav = make_wav_bytes(duration_seconds=1.5, base_freq=180.0)
+    now = utc_now()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for start in (now - timedelta(seconds=5), now - timedelta(days=3)):
+            up = await client.post(
+                "/v1/chunks/upload",
+                headers={"X-API-Key": settings.api_key},
+                data={
+                    "session_id": "sess_late",
+                    "started_at": start.isoformat(),
+                    "ended_at": (start + timedelta(seconds=2)).isoformat(),
+                    "duration_seconds": "2.0",
+                },
+                files={"audio": ("c.wav", wav, "audio/wav")},
+            )
+            await app.state.processor.process_chunk(up.json()["chunk_id"])
+        await client.post("/v1/episodes/flush", headers={"X-API-Key": settings.api_key}, json={"force": True})
+
+    episodes = app.state.db.list_episodes(limit=10)
+    assert sorted(len(ep.transcript_ids) for ep in episodes) == [1, 1]
+    app.state.db.close()

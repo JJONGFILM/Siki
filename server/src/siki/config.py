@@ -50,9 +50,10 @@ class SikiSettings(BaseSettings):
     anthropic_api_key: str = ""
     stt_polish_enabled: bool = True
     stt_polish_backend: Literal["auto", "anthropic", "gemini", "openai_compat", "off"] = "auto"
-    stt_polish_model: str = "claude-haiku-5-5"
-    stt_episode_polish_model: str = "claude-sonnet-5-5"
+    stt_polish_model: str = "claude-opus-5-6"
+    stt_episode_polish_model: str = "claude-opus-5-6"
     stt_polish_timeout_seconds: float = Field(default=12.0, ge=1.0, le=60.0)
+    stt_episode_polish_timeout_seconds: float = Field(default=40.0, ge=1.0, le=120.0)
 
     # Speaker verification policy (empirically calibrated with 3D-Speaker Cam++ ONNX)
     speaker_backend: Literal["sherpa_campplus", "spectral"] = "sherpa_campplus"
@@ -111,6 +112,8 @@ class SikiSettings(BaseSettings):
     fast_lane_enabled: bool = True
     fast_lane_cooldown_seconds: float = Field(default=15.0, ge=0.0, le=300.0)
     fast_lane_context_utterances: int = Field(default=4, ge=0, le=10)
+    # Backlog uploaded after an outage is no longer "real time"; leave it to the Deep Lane
+    fast_lane_max_age_seconds: float = Field(default=900.0, ge=0.0)
 
     @property
     def db_path(self) -> Path:

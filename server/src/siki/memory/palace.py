@@ -212,10 +212,14 @@ class MemoryPalaceEngine:
             silence_limit = self.settings.episode_silence_seconds
 
             open_ep = self.db.get_latest_open_episode(chunk.session_id)
-            # If the existing open episode is already separated by > silence_limit in capture time,
-            # finalize it first before starting a fresh open episode for the new chunk.
+            # If the existing open episode is already separated by > silence_limit in capture time
+            # (in either direction: retried chunks can arrive late), finalize it first before
+            # starting a fresh open episode for the new chunk.
             if open_ep is not None and silence_limit > 0.0:
-                gap_sec = (chunk.started_at - open_ep.ended_at).total_seconds()
+                gap_sec = max(
+                    (chunk.started_at - open_ep.ended_at).total_seconds(),
+                    (open_ep.started_at - chunk.ended_at).total_seconds(),
+                )
                 if gap_sec >= silence_limit:
                     results.extend(await self._finalize_episode_unlocked(open_ep.episode_id))
                     open_ep = None

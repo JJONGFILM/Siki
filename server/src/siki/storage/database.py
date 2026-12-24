@@ -337,16 +337,16 @@ class SikiDatabase:
             )
             self._conn.commit()
 
-    def list_pending_chunks(self, limit: int = 50) -> list[AudioChunk]:
+    def list_pending_chunks(self) -> list[AudioChunk]:
+        """Chunks that still have audio but no transcript, in capture order."""
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT * FROM audio_chunks
-                WHERE status IN (?, ?, ?)
-                ORDER BY created_at ASC
-                LIMIT ?
+                WHERE status IN (?, ?, ?) AND audio_path IS NOT NULL
+                ORDER BY started_at ASC
                 """,
-                (ChunkStatus.STORED.value, ChunkStatus.PROCESSING.value, ChunkStatus.FAILED.value, limit),
+                (ChunkStatus.STORED.value, ChunkStatus.PROCESSING.value, ChunkStatus.FAILED.value),
             ).fetchall()
             return [self._row_to_chunk(r) for r in rows]
 

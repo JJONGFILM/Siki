@@ -309,8 +309,9 @@ struct SikiSetupWindow: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(SikiColor.inkSecondary)
                         Picker("문맥 다듬기 모델", selection: $manager.config.sttPolishModel) {
-                            Text("claude-haiku-5-5 (실시간 빠름 · ~0.7초 · 추천)").tag("claude-haiku-5-5")
-                            Text("claude-sonnet-5-5 (고정밀)").tag("claude-sonnet-5-5")
+                            Text("claude-opus-5-6 (최고 정밀 · 추천)").tag("claude-opus-5-6")
+                            Text("claude-sonnet-5-6 (균형)").tag("claude-sonnet-5-6")
+                            Text("claude-haiku-5-5 (저비용)").tag("claude-haiku-5-5")
                         }
                         .labelsHidden()
 
