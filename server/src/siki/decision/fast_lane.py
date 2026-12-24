@@ -16,6 +16,7 @@ from siki.domain.models import (
     ConversationKind,
     TargetAgent,
     Transcript,
+    utc_now,
 )
 from siki.storage.database import SikiDatabase
 
@@ -100,6 +101,13 @@ class FastLaneService:
             return FastLaneResult(
                 decision=UtteranceDecision(is_noise=True, reason="background_or_empty"),
                 skipped_reason="background_or_empty",
+            )
+
+        max_age = self.settings.fast_lane_max_age_seconds
+        if max_age > 0 and (utc_now() - chunk.ended_at).total_seconds() > max_age:
+            return FastLaneResult(
+                decision=UtteranceDecision(reason="stale_capture"),
+                skipped_reason="stale_capture",
             )
 
         recent_context = self._collect_recent_context(chunk, transcript)

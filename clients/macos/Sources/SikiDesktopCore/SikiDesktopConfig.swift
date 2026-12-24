@@ -85,8 +85,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         geminiModel: String = "gemini-transcribe-1",
         anthropicApiKey: String = "",
         sttPolishEnabled: Bool = true,
-        sttPolishModel: String = "claude-haiku-5-5",
-        sttEpisodePolishModel: String = "claude-sonnet-5-5",
+        sttPolishModel: String = "claude-opus-5-6",
+        sttEpisodePolishModel: String = "claude-opus-5-6",
         speakerMatchThreshold: Double = 0.45,
         analysisMode: SikiAnalysisModeOption = .passthrough,
         publicBaseUrl: String = "",
@@ -138,8 +138,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-transcribe-1"
         self.anthropicApiKey = try c.decodeIfPresent(String.self, forKey: .anthropicApiKey) ?? ""
         self.sttPolishEnabled = try c.decodeIfPresent(Bool.self, forKey: .sttPolishEnabled) ?? true
-        self.sttPolishModel = try c.decodeIfPresent(String.self, forKey: .sttPolishModel) ?? "claude-haiku-5-5"
-        self.sttEpisodePolishModel = try c.decodeIfPresent(String.self, forKey: .sttEpisodePolishModel) ?? "claude-sonnet-5-5"
+        self.sttPolishModel = try c.decodeIfPresent(String.self, forKey: .sttPolishModel) ?? "claude-opus-5-6"
+        self.sttEpisodePolishModel = try c.decodeIfPresent(String.self, forKey: .sttEpisodePolishModel) ?? "claude-opus-5-6"
         self.speakerMatchThreshold = try c.decodeIfPresent(Double.self, forKey: .speakerMatchThreshold) ?? 0.45
         self.analysisMode = try c.decodeIfPresent(SikiAnalysisModeOption.self, forKey: .analysisMode) ?? .passthrough
         self.publicBaseUrl = try c.decodeIfPresent(String.self, forKey: .publicBaseUrl) ?? ""
@@ -299,8 +299,8 @@ public final class SikiDesktopConfigStore {
         cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-transcribe-1"
         cfg.anthropicApiKey = env["SIKI_ANTHROPIC_API_KEY"] ?? ""
         cfg.sttPolishEnabled = (env["SIKI_STT_POLISH_ENABLED"]?.lowercased() != "false")
-        cfg.sttPolishModel = env["SIKI_STT_POLISH_MODEL"] ?? "claude-haiku-5-5"
-        cfg.sttEpisodePolishModel = env["SIKI_STT_EPISODE_POLISH_MODEL"] ?? "claude-sonnet-5-5"
+        cfg.sttPolishModel = env["SIKI_STT_POLISH_MODEL"] ?? "claude-opus-5-6"
+        cfg.sttEpisodePolishModel = env["SIKI_STT_EPISODE_POLISH_MODEL"] ?? "claude-opus-5-6"
         if let thr = env["SIKI_SPEAKER_MATCH_THRESHOLD"], let val = Double(thr) {
             cfg.speakerMatchThreshold = val
         }

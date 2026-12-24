@@ -309,7 +309,7 @@ async def test_anthropic_claude_polisher_handles_fenced_json_and_episode_model_o
     assert "Jev" in ep_out and "Claude Duet" in ep_out
     assert seen_models == ["claude-haiku-5-5", "claude-sonnet-5-5"]
 
-    # Without Anthropic key (default claude-haiku-5-5 model), auto mode must NOT fall back to Gemini 3.x
+    # Without Anthropic key (default Claude model), auto mode must NOT fall back to Gemini 3.x
     no_claude = SikiSettings(
         data_dir=tmp_path,
         gemini_api_key="test-gemini-key",

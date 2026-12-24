@@ -121,7 +121,7 @@ class TranscriptPolisher:
 
     ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
     ANTHROPIC_VERSION = "2023-06-01"
-    DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
+    DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-6"
     GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
     def __init__(
@@ -378,12 +378,17 @@ class TranscriptPolisher:
             model = self._resolve_anthropic_model(for_episode=for_episode)
             payload = {
                 "model": model,
-                "max_tokens": 2048 if for_episode else 768,
+                # Reasoning tokens count toward max_tokens, so long episodes need headroom
+                "max_tokens": 8192 if for_episode else 1536,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_prompt}],
             }
             async with httpx.AsyncClient(
-                timeout=self.settings.stt_polish_timeout_seconds,
+                timeout=(
+                    self.settings.stt_episode_polish_timeout_seconds
+                    if for_episode
+                    else self.settings.stt_polish_timeout_seconds
+                ),
                 transport=self._http_transport,
             ) as client:
                 resp = await client.post(
