@@ -30,7 +30,7 @@ from siki.speaker.verifier import AudioTooShortError, SpeakerVerifier
 from siki.storage.audio_store import AudioStore
 from siki.storage.database import SikiDatabase
 from siki.stt.base import Transcriber, invoke_transcriber
-from siki.stt.polisher import TranscriptPolisher
+from siki.stt.polisher import TranscriptPolisher, apply_confusion_pairs
 from siki.stt.text_sanitizer import is_hallucination_or_noise, sanitize_korean_text
 
 logger = logging.getLogger(__name__)
@@ -349,6 +349,13 @@ class AudioPipelineProcessor:
                 for wrong in term.confused_forms
                 if wrong and term.term and wrong != term.term
             ]
+            # Pairs learned from edits (e.g. 모르게→물게) need the polisher's context; hand-registered ones don't
+            registered_pairs = [
+                (wrong, term.term)
+                for term in memory_terms
+                if term.source == "manual"
+                for wrong in term.confused_forms
+            ]
 
             try:
                 stt_result = await invoke_transcriber(
@@ -476,6 +483,14 @@ class AudioPipelineProcessor:
                 kind = ConversationKind.MONOLOGUE
             else:
                 kind = ConversationKind.CONVERSATION
+
+            if kind == ConversationKind.BACKGROUND and registered_pairs:
+                # Background speech skips the polisher, so apply registered name corrections here
+                enriched_segments = [
+                    s.model_copy(update={"text": apply_confusion_pairs(s.text, registered_pairs)})
+                    for s in enriched_segments
+                ]
+                cleaned_full_text = " ".join(s.text for s in enriched_segments).strip()
 
             # Speakly-style real-time utterance polish using recent context & personal dictionary
             if (
