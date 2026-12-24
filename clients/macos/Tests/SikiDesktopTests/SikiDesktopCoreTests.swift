@@ -87,6 +87,28 @@ struct SikiDesktopSelfTestMain {
         assertEqual(env["SIKI_FAST_LANE_ENABLED"], "true", "env_fast_lane")
         assertEqual(env["SIKI_MEMORY_PALACE_ENABLED"], "true", "env_memory_palace")
 
+        // An existing LaunchAgent running MAI must survive import -> save, or the
+        // settings window would silently switch the server back to Gemini.
+        let maiAgentURL = tmpDir.appendingPathComponent("mai.plist")
+        try PropertyListSerialization.data(
+            fromPropertyList: ["EnvironmentVariables": [
+                "SIKI_STT_BACKEND": "mai",
+                "SIKI_AZURE_SPEECH_ENDPOINT": "https://example.invalid",
+                "SIKI_AZURE_SPEECH_KEY": "test-azure-key",
+            ]],
+            format: .xml,
+            options: 0
+        ).write(to: maiAgentURL)
+        let maiStore = SikiDesktopConfigStore(
+            configURL: tmpDir.appendingPathComponent("mai-desktop.json"),
+            launchAgentURL: maiAgentURL
+        )
+        try maiStore.save(maiStore.load())
+        let maiEnv = maiStore.buildLaunchAgentEnvironment(config: maiStore.load())
+        assertEqual(maiEnv["SIKI_STT_BACKEND"], "mai", "mai_backend_round_trip")
+        assertEqual(maiEnv["SIKI_AZURE_SPEECH_ENDPOINT"], "https://example.invalid", "mai_endpoint_round_trip")
+        assertEqual(maiEnv["SIKI_AZURE_SPEECH_KEY"], "test-azure-key", "mai_key_round_trip")
+
         // 5. Memory Palace & Episode JSON decoding
         let roomsJson = """
         {

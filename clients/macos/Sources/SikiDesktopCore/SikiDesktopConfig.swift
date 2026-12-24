@@ -2,6 +2,7 @@ import Foundation
 import Security
 
 public enum SikiSttBackendOption: String, CaseIterable, Codable, Identifiable, Sendable {
+    case mai = "mai"
     case gemini = "gemini"
     case mlxWhisper = "mlx_whisper"
     case fasterWhisper = "faster_whisper"
@@ -10,8 +11,10 @@ public enum SikiSttBackendOption: String, CaseIterable, Codable, Identifiable, S
 
     public var displayName: String {
         switch self {
+        case .mai:
+            return "Microsoft MAI-Transcribe 2.5 (추천)"
         case .gemini:
-            return "Gemini Transcribe 1 (추천)"
+            return "Gemini Transcribe 1"
         case .mlxWhisper:
             return "무료 로컬 Apple Silicon (MLX)"
         case .fasterWhisper:
@@ -21,6 +24,8 @@ public enum SikiSttBackendOption: String, CaseIterable, Codable, Identifiable, S
 
     public var subtitle: String {
         switch self {
+        case .mai:
+            return "한국어 대화에 강한 전사 엔진 + Claude 문맥 다듬기"
         case .gemini:
             return "전용 한국어 전사 엔진 + Claude 문맥 다듬기"
         case .mlxWhisper:
@@ -55,6 +60,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
     public var apiKey: String
     public var mcpToken: String
     public var sttBackend: SikiSttBackendOption
+    public var azureSpeechEndpoint: String
+    public var azureSpeechKey: String
     public var geminiApiKey: String
     public var geminiModel: String
     public var anthropicApiKey: String
@@ -81,6 +88,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         apiKey: String = "",
         mcpToken: String = "",
         sttBackend: SikiSttBackendOption = .gemini,
+        azureSpeechEndpoint: String = "",
+        azureSpeechKey: String = "",
         geminiApiKey: String = "",
         geminiModel: String = "gemini-transcribe-1",
         anthropicApiKey: String = "",
@@ -106,6 +115,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.apiKey = apiKey
         self.mcpToken = mcpToken
         self.sttBackend = sttBackend
+        self.azureSpeechEndpoint = azureSpeechEndpoint
+        self.azureSpeechKey = azureSpeechKey
         self.geminiApiKey = geminiApiKey
         self.geminiModel = geminiModel
         self.anthropicApiKey = anthropicApiKey
@@ -134,6 +145,8 @@ public struct SikiDesktopConfig: Codable, Equatable, Sendable {
         self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
         self.mcpToken = try c.decodeIfPresent(String.self, forKey: .mcpToken) ?? ""
         self.sttBackend = try c.decodeIfPresent(SikiSttBackendOption.self, forKey: .sttBackend) ?? .gemini
+        self.azureSpeechEndpoint = try c.decodeIfPresent(String.self, forKey: .azureSpeechEndpoint) ?? ""
+        self.azureSpeechKey = try c.decodeIfPresent(String.self, forKey: .azureSpeechKey) ?? ""
         self.geminiApiKey = try c.decodeIfPresent(String.self, forKey: .geminiApiKey) ?? ""
         self.geminiModel = try c.decodeIfPresent(String.self, forKey: .geminiModel) ?? "gemini-transcribe-1"
         self.anthropicApiKey = try c.decodeIfPresent(String.self, forKey: .anthropicApiKey) ?? ""
@@ -261,6 +274,10 @@ public final class SikiDesktopConfigStore {
         if !config.anthropicApiKey.isEmpty {
             env["SIKI_ANTHROPIC_API_KEY"] = config.anthropicApiKey
         }
+        if !config.azureSpeechKey.isEmpty {
+            env["SIKI_AZURE_SPEECH_ENDPOINT"] = config.azureSpeechEndpoint
+            env["SIKI_AZURE_SPEECH_KEY"] = config.azureSpeechKey
+        }
         if !config.geminiApiKey.isEmpty {
             env["SIKI_GEMINI_API_KEY"] = config.geminiApiKey
         }
@@ -295,6 +312,8 @@ public final class SikiDesktopConfigStore {
         if let stt = env["SIKI_STT_BACKEND"], let parsed = SikiSttBackendOption(rawValue: stt) {
             cfg.sttBackend = parsed
         }
+        cfg.azureSpeechEndpoint = env["SIKI_AZURE_SPEECH_ENDPOINT"] ?? ""
+        cfg.azureSpeechKey = env["SIKI_AZURE_SPEECH_KEY"] ?? ""
         cfg.geminiApiKey = env["SIKI_GEMINI_API_KEY"] ?? ""
         cfg.geminiModel = env["SIKI_GEMINI_STT_MODEL"] ?? "gemini-transcribe-1"
         cfg.anthropicApiKey = env["SIKI_ANTHROPIC_API_KEY"] ?? ""

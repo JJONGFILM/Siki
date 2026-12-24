@@ -27,9 +27,9 @@ class SikiSettings(BaseSettings):
     retention_sweep_interval_seconds: int = Field(default=3600, ge=30)
 
     # Korean STT backend
-    stt_backend: Literal["faster_whisper", "mlx_whisper", "gemini", "returnzero", "clova", "mock"] = (
-        "faster_whisper"
-    )
+    stt_backend: Literal[
+        "faster_whisper", "mlx_whisper", "gemini", "mai", "returnzero", "clova", "mock"
+    ] = "faster_whisper"
     whisper_model: str = "large-v3-turbo"
     whisper_device: str = "cpu"
     whisper_compute_type: str = "int8"
@@ -41,6 +41,9 @@ class SikiSettings(BaseSettings):
     gemini_api_key: str = ""
     gemini_stt_model: str = "gemini-transcribe-1"
     gemini_stt_fallback_model: str = ""
+    azure_speech_endpoint: str = ""
+    azure_speech_key: str = ""
+    mai_stt_model: str = "MAI-Transcribe-2.5"
     returnzero_client_id: str = ""
     returnzero_client_secret: str = ""
     clova_speech_invoke_url: str = ""

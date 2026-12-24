@@ -7,6 +7,7 @@ from siki.stt.base import Transcriber
 from siki.stt.cloud_plugins import (
     ClovaSpeechTranscriber,
     GeminiTranscriber,
+    MaiTranscriber,
     MockTranscriber,
     ReturnZeroTranscriber,
 )
@@ -29,6 +30,12 @@ def build_transcriber(settings: SikiSettings) -> Transcriber:
             api_key=settings.gemini_api_key,
             model=settings.gemini_stt_model,
             fallback_model=settings.gemini_stt_fallback_model,
+        )
+    if settings.stt_backend == "mai":
+        return MaiTranscriber(
+            endpoint=settings.azure_speech_endpoint,
+            api_key=settings.azure_speech_key,
+            model=settings.mai_stt_model,
         )
     if settings.stt_backend == "returnzero":
         return ReturnZeroTranscriber(

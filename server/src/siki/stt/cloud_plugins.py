@@ -1,14 +1,16 @@
-"""Cloud Korean STT plugins (ReturnZero VITO, Naver Clova Speech) and test transcriber."""
+"""Cloud Korean STT plugins (ReturnZero, Clova Speech, MAI-Transcribe, Gemini) and test transcriber."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import wave
 from pathlib import Path
 
 import httpx
+import numpy as np
 
 from siki.speaker.verifier import load_audio_mono_16k
 from siki.stt.base import RawSegment, STTResult, Transcriber
@@ -151,6 +153,98 @@ class ClovaSpeechTranscriber(Transcriber):
             engine=self.name,
             language="ko-KR",
             full_text=full_text,
+            segments=segments,
+        )
+
+
+class MaiTranscriber(Transcriber):
+    """Microsoft MAI-Transcribe STT plugin via the Azure Speech fast transcription API."""
+
+    API_VERSION = "2025-10-15"
+
+    def __init__(
+        self,
+        endpoint: str,
+        api_key: str,
+        model: str = "MAI-Transcribe-2.5",
+        http_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        if not endpoint or not api_key:
+            raise ValueError("MAI-Transcribe requires SIKI_AZURE_SPEECH_ENDPOINT and SIKI_AZURE_SPEECH_KEY")
+        self.endpoint = endpoint.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self._http_transport = http_transport
+
+    @property
+    def name(self) -> str:
+        return f"microsoft:{self.model}"
+
+    @staticmethod
+    def _to_wav(audio_path: Path) -> bytes:
+        """The API takes WAV, MP3, FLAC or Ogg-Opus, but the phone records M4A."""
+        samples, sample_rate, _ = load_audio_mono_16k(audio_path)
+        pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm.tobytes())
+        return buffer.getvalue()
+
+    async def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        language: str = "ko",
+        custom_vocab: list[str] | None = None,
+    ) -> STTResult:
+        definition: dict[str, object] = {
+            "locales": [language.split("-")[0]],
+            "enhancedMode": {
+                "enabled": True,
+                "model": self.model,
+                "modelOptions": {"timestamps": "segment"},
+            },
+            "diarization": {"enabled": True},
+            # Masked words ("**") would be rewritten into something never said by the polisher
+            "profanityFilterMode": "None",
+        }
+        phrases = list(dict.fromkeys(v.strip() for v in custom_vocab or [] if v.strip()))
+        if phrases:
+            definition["phraseList"] = {"phrases": phrases}
+
+        wav = await asyncio.to_thread(self._to_wav, audio_path)
+        async with httpx.AsyncClient(timeout=60.0, transport=self._http_transport) as client:
+            resp = await client.post(
+                f"{self.endpoint}/speechtotext/transcriptions:transcribe",
+                params={"api-version": self.API_VERSION},
+                headers={"Ocp-Apim-Subscription-Key": self.api_key},
+                data={"definition": json.dumps(definition, ensure_ascii=False)},
+                files={"audio": ("audio.wav", wav, "audio/wav")},
+            )
+        resp.raise_for_status()
+
+        segments = []
+        for phrase in resp.json().get("phrases", []):
+            text = sanitize_korean_text(str(phrase.get("text", "")))
+            if not text:
+                continue
+            start_ms = int(phrase.get("offsetMilliseconds", 0))
+            segments.append(
+                RawSegment(
+                    start_ms=start_ms,
+                    end_ms=start_ms + int(phrase.get("durationMilliseconds", 0)),
+                    text=text,
+                    speaker_id=f"speaker_{phrase.get('speaker', 0)}",
+                    confidence=float(phrase.get("confidence", 0.0)),
+                )
+            )
+        return STTResult(
+            engine=self.name,
+            language="ko-KR" if language.startswith("ko") else language,
+            full_text=" ".join(s.text for s in segments),
             segments=segments,
         )
 

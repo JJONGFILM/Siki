@@ -30,7 +30,7 @@
 # data/releases/Siki-macOS.dmg 생성 → Siki.app을 응용 프로그램 폴더로 드래그
 ```
 
-1. 상단 메뉴바의 **Siki** 앱을 열고 **음성 인식** 탭에서 원하는 엔진(Gemini 또는 무료 로컬 MLX/Whisper)을 선택합니다.
+1. 상단 메뉴바의 **Siki** 앱을 열고 **음성 인식** 탭에서 원하는 엔진(Microsoft MAI, Gemini 또는 무료 로컬 MLX/Whisper)을 선택합니다.
 2. **저장 및 서버 적용**을 누르면 백그라운드 서버가 자동으로 시작됩니다.
 3. **폰 연결 (QR)** 탭의 QR 코드를 Android Siki 앱(`설정 → QR 코드로 PC 연결`)으로 스캔하면 집 Wi-Fi·외출 주소·보안 키가 자동 입력됩니다.
 4. **외부 에이전트** 탭에서 MCP 주소를 원클릭 복사해 Claude Duet · Dot · Grok Bot · 피클에 붙여넣습니다.
