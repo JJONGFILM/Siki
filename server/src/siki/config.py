@@ -50,8 +50,8 @@ class SikiSettings(BaseSettings):
     anthropic_api_key: str = ""
     stt_polish_enabled: bool = True
     stt_polish_backend: Literal["auto", "anthropic", "gemini", "openai_compat", "off"] = "auto"
-    stt_polish_model: str = "claude-opus-5-6"
-    stt_episode_polish_model: str = "claude-opus-5-6"
+    stt_polish_model: str = "claude-haiku-5-5"
+    stt_episode_polish_model: str = "claude-sonnet-5-6"
     stt_polish_timeout_seconds: float = Field(default=12.0, ge=1.0, le=60.0)
     stt_episode_polish_timeout_seconds: float = Field(default=40.0, ge=1.0, le=120.0)
 

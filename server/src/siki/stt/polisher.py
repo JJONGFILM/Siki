@@ -121,7 +121,7 @@ class TranscriptPolisher:
 
     ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
     ANTHROPIC_VERSION = "2023-06-01"
-    DEFAULT_ANTHROPIC_MODEL = "claude-opus-5-6"
+    DEFAULT_ANTHROPIC_MODEL = "claude-haiku-5-5"
     GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 
     def __init__(
