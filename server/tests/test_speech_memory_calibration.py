@@ -198,3 +198,42 @@ async def test_negative_speaker_feedback_learns_non_self_profile_and_text_only_d
         assert is_self_after is False
 
     app.state.db.close()
+
+
+@pytest.mark.asyncio
+async def test_registered_corrections_reach_background_speech(settings: SikiSettings) -> None:
+    class NameTranscriber(VocabCapturingTranscriber):
+        async def transcribe(self, audio_path: Path, **_: object) -> STTResult:
+            text = "하영이한테 모르게 전화해"
+            segment = RawSegment(start_ms=0, end_ms=2000, text=text, speaker_id="speaker_0", confidence=0.9)
+            return STTResult(engine=self.name, language="ko-KR", full_text=text, segments=[segment])
+
+    app = create_app(settings, transcriber=NameTranscriber(), mount_mcp=False)
+    headers = {"X-API-Key": settings.api_key}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post(
+            "/v1/voice-profile/enroll",
+            headers=headers,
+            data={"label": "self", "is_self": "true"},
+            files={"audio": ("self.wav", make_wav_bytes(duration_seconds=2.0, base_freq=180.0), "audio/wav")},
+        )
+        await client.post(
+            "/v1/memory/speech/terms",
+            headers=headers,
+            json={"term": "하용", "confused_forms": ["하영"]},
+        )
+        app.state.db.learn_speech_term("물게", confused_form="모르게")
+        up = await client.post(
+            "/v1/chunks/upload",
+            headers=headers,
+            data={"session_id": "sess_bg", "duration_seconds": "2.0"},
+            files={"audio": ("other.wav", make_wav_bytes(duration_seconds=2.0, base_freq=420.0), "audio/wav")},
+        )
+        tr = await app.state.processor.process_chunk(up.json()["chunk_id"], bypass_pre_gate=True)
+
+    assert tr is not None and tr.kind.value == "background"
+    # The registered name is fixed; the pair learned from an edit is left to the polisher
+    assert tr.full_text == "하용이한테 모르게 전화해"
+    assert tr.segments[0].text == tr.full_text
+    app.state.db.close()

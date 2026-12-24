@@ -47,6 +47,17 @@ def _safe_confusion_pairs(
     ]
 
 
+def apply_confusion_pairs(text: str, confusion_pairs: list[tuple[str, str]] | None) -> str:
+    """Replace >=2-char misheard forms at word starts (never inside a word, like 뭐→여보)."""
+    out = text
+    for wrong, right in sorted(_safe_confusion_pairs(confusion_pairs), key=lambda pair: -len(pair[0])):
+        if wrong.isascii():
+            out = re.sub(rf"\b{re.escape(wrong)}\b", right, out, flags=re.IGNORECASE)
+        else:
+            out = re.sub(rf"(?<![가-힣A-Za-z0-9]){re.escape(wrong)}", right, out)
+    return out
+
+
 def apply_heuristic_polish(
     text: str,
     *,
@@ -57,20 +68,7 @@ def apply_heuristic_polish(
     if not out:
         return ""
 
-    # Apply only >=2-char confusion pairs at word-start boundaries (never corrupt substrings like 뭐→여보)
-    safe_pairs = _safe_confusion_pairs(confusion_pairs)
-    if safe_pairs:
-        ordered_pairs = sorted(safe_pairs, key=lambda pair: -len(pair[0]))
-        for wrong, right in ordered_pairs:
-            if wrong.isascii():
-                out = re.sub(rf"\b{re.escape(wrong)}\b", right, out, flags=re.IGNORECASE)
-            else:
-                out = re.sub(
-                    rf"(?<![가-힣A-Za-z0-9]){re.escape(wrong)}",
-                    right,
-                    out,
-                )
-
+    out = apply_confusion_pairs(out, confusion_pairs)
     out = _FILLER_LEADING.sub("", out)
     out = _FILLER_INLINE.sub(" ", out)
     out = _REPEATED_WORD.sub(r"\1", out)
