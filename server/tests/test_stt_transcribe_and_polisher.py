@@ -13,7 +13,7 @@ from siki.config import SikiSettings
 from siki.domain.models import EpisodeStatus, TranscriptSegment, utc_now
 from siki.main import create_app
 from siki.stt.base import RawSegment, STTResult, Transcriber
-from siki.stt.cloud_plugins import GeminiTranscriber
+from siki.stt.cloud_plugins import GeminiTranscriber, MaiTranscriber
 from siki.stt.polisher import TranscriptPolisher, apply_heuristic_polish
 from tests.conftest import make_wav_bytes
 
@@ -602,3 +602,47 @@ async def test_polisher_never_corrupts_substrings_or_pre_mutates_before_llm(tmp_
     assert "여보야" not in seen_prompt[0]
     assert "뭐→여보" not in seen_prompt[0]
     assert "여보야" not in res
+
+
+@pytest.mark.asyncio
+async def test_mai_transcriber_sends_vocabulary_and_keeps_speaker_turns(tmp_path: Path) -> None:
+    seen: dict[str, str] = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = (await request.aread()).decode("utf-8", errors="replace")
+        return httpx.Response(
+            200,
+            json={
+                "durationMilliseconds": 3000,
+                "phrases": [
+                    {
+                        "speaker": 1,
+                        "offsetMilliseconds": 100,
+                        "durationMilliseconds": 900,
+                        "text": "중급반 몇 시야?",
+                    },
+                    {
+                        "speaker": 2,
+                        "offsetMilliseconds": 1200,
+                        "durationMilliseconds": 800,
+                        "text": "네 시요.",
+                    },
+                ],
+            },
+        )
+
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(make_wav_bytes(duration_seconds=3.0))
+    stt = MaiTranscriber(
+        "https://siki.example/", "test-key", http_transport=httpx.MockTransport(handler)
+    )
+    result = await stt.transcribe(clip, custom_vocab=["중급반", "중급반"])
+
+    assert seen["url"].startswith("https://siki.example/speechtotext/transcriptions:transcribe?")
+    assert '"phrases": ["중급반"]' in seen["body"]
+    assert result.full_text == "중급반 몇 시야? 네 시요."
+    assert [(s.speaker_id, s.start_ms, s.end_ms) for s in result.segments] == [
+        ("speaker_1", 100, 1000),
+        ("speaker_2", 1200, 2000),
+    ]
