@@ -38,12 +38,23 @@ logger = logging.getLogger(__name__)
 # Waits between STT attempts when the provider is rate limited or unreachable (~9 min total).
 # The worker holds its queue meanwhile so chunks keep reaching episodes in capture order.
 STT_RETRY_DELAYS_SECONDS: tuple[float, ...] = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0)
+# A spent daily quota outlasts those retries. Poll with the same chunk instead of setting it aside,
+# so the oldest audio (first to expire) is transcribed first once the quota is back.
+DAILY_QUOTA_POLL_SECONDS = 600.0
 
 
 def is_transient_stt_error(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code in (408, 429, 500, 502, 503, 504)
     return isinstance(exc, httpx.TransportError)
+
+
+def is_daily_quota_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code == 429
+        and "PerDay" in exc.response.text
+    )
 
 
 def _describe_error(exc: Exception) -> str:
@@ -88,6 +99,7 @@ class AudioPipelineProcessor:
         self.suppression = suppression
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._retryable: set[str] = set()
+        self._daily_quota_spent = False
         self._deferred: list[str] = []
         self._bg_tasks: set[asyncio.Task[object]] = set()
         self._worker_task: asyncio.Task[None] | None = None
@@ -176,13 +188,14 @@ class AudioPipelineProcessor:
 
     async def _process_with_retry(self, chunk_id: str) -> None:
         await self.process_chunk(chunk_id)
-        for delay in STT_RETRY_DELAYS_SECONDS:
-            if chunk_id not in self._retryable:
+        delays = iter(STT_RETRY_DELAYS_SECONDS)
+        while chunk_id in self._retryable:
+            delay = DAILY_QUOTA_POLL_SECONDS if self._daily_quota_spent else next(delays, None)
+            if delay is None:
+                self._deferred.append(chunk_id)
                 return
             await asyncio.sleep(delay)
             await self.process_chunk(chunk_id)
-        if chunk_id in self._retryable:
-            self._deferred.append(chunk_id)
 
     def _requeue_deferred(self) -> None:
         """Give chunks that outlasted every retry another round (runs with the retention sweep)."""
@@ -348,6 +361,7 @@ class AudioPipelineProcessor:
             except Exception as exc:
                 if is_transient_stt_error(exc):
                     self._retryable.add(chunk_id)
+                    self._daily_quota_spent = is_daily_quota_error(exc)
                 raise
             cleaned_raw = []
             for seg in stt_result.segments:

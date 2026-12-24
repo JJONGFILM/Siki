@@ -76,10 +76,11 @@ async def test_audio_survives_stt_crash_and_deduplicates_retries(settings: SikiS
 
 
 class RateLimitedTranscriber(Transcriber):
-    """Returns 429 for the first `failures` calls, like a Gemini per-minute quota."""
+    """Returns 429 for the first `failures` calls, like an exhausted Gemini quota."""
 
-    def __init__(self, failures: int) -> None:
+    def __init__(self, failures: int, message: str = "quota exceeded per minute") -> None:
         self.failures = failures
+        self.message = message
         self.seen: list[str] = []
 
     @property
@@ -90,7 +91,7 @@ class RateLimitedTranscriber(Transcriber):
         self.seen.append(audio_path.stem)
         if len(self.seen) <= self.failures:
             request = httpx.Request("POST", "https://stt.example/transcribe")
-            response = httpx.Response(429, request=request, text="quota exceeded per minute")
+            response = httpx.Response(429, request=request, text=self.message)
             response.raise_for_status()
         return STTResult(engine=self.name, language="ko-KR", full_text="", segments=[])
 
@@ -131,6 +132,26 @@ async def test_rate_limited_chunks_are_retried_in_capture_order(
         assert stt.seen == [first, first, first, second]
         for chunk_id in (first, second):
             assert app.state.db.get_chunk(chunk_id).status == ChunkStatus.TRANSCRIBED
+
+
+@pytest.mark.asyncio
+async def test_daily_quota_holds_the_oldest_chunk_until_quota_returns(
+    settings: SikiSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("siki.pipeline.processor.STT_RETRY_DELAYS_SECONDS", (0.0,))
+    monkeypatch.setattr("siki.pipeline.processor.DAILY_QUOTA_POLL_SECONDS", 0.0)
+    quota_id = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+    stt = RateLimitedTranscriber(failures=5, message=quota_id)
+    app = create_app(settings, transcriber=stt, mount_mcp=False)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        first = await _upload(client, settings, 1)
+        second = await _upload(client, settings, 2)
+        await asyncio.wait_for(app.state.processor._queue.join(), timeout=5)
+
+        assert stt.seen == [first] * 6 + [second]
 
 
 @pytest.mark.asyncio
